@@ -65,7 +65,7 @@ def viz_graph_fingerprint(G) -> str:
     nodes = []
     for node, data in G.nodes(data=True):
         fields = {key: data.get(key) for key in
-                  ("prompt", "persona", "fx", "fx_params", "model", "tokens", "extra_params")}
+                  ("prompt", "persona", "fx", "fx_params", "model", "tokens", "extra_params", "temperature", "cache", "_cache_parents")}
         nodes.append((str(node), fields))
     edges = []
     for source, target, key, data in G.edges(keys=True, data=True):
@@ -119,7 +119,8 @@ def viz_is_enabled() -> bool:
 
 def viz_emit(event_type: str, payload: dict) -> None:
     """Thread-safe broadcast. No-op when viz is off. Never raises."""
-    if not _viz_enabled:
+    from .runtime import private_diagnostics
+    if not _viz_enabled or private_diagnostics():
         return
     global _event_sequence
     with _event_log_lock:
@@ -274,6 +275,9 @@ def viz_notify_graph_load(G, chatnet=None) -> int:
                 return cid
             _chatnet_graphs.add(cid)
 
+        from .core import _nodeCacheDisabled
+        from .runtime import private_diagnostics
+        redact = private_diagnostics() or any(_nodeCacheDisabled(G, node) for node in G)
         title = _generate_title_sync(G, cid)
         graph_fingerprint = viz_graph_fingerprint(G)
         shape_fingerprint = viz_graph_shape_fingerprint(G)
@@ -285,7 +289,8 @@ def viz_notify_graph_load(G, chatnet=None) -> int:
                 "id": str(n),
                 "label": str(n),
                 "chatnet_id": cid,
-                "prompt": (str(data.get("prompt", ""))[:500] if data.get("prompt") else ""),
+                "prompt": ("[content redacted]" if redact else
+                           (str(data.get("prompt", ""))[:500] if data.get("prompt") else "")),
                 "fx": str(data.get("fx", "")),
             })
 
@@ -297,7 +302,7 @@ def viz_notify_graph_load(G, chatnet=None) -> int:
             prompt = ""
             if isinstance(data, dict):
                 fx = str(data.get("fx", k if isinstance(k, str) else ""))
-                prompt = str(data.get("prompt", ""))[:200]
+                prompt = "[content redacted]" if redact else str(data.get("prompt", ""))[:200]
             else:
                 fx = str(k)
             edge_id = f"{u}-{v}__{idx}"

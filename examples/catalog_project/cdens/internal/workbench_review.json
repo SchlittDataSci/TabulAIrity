@@ -1,0 +1,19 @@
+{
+  "nodes": [
+    {
+      "key": "Start",
+      "prompt": "[request]\n[validation_feedback]",
+      "persona": "You develop simple, evidence-grounded data extraction workflows.",
+      "fx": "insertJson",
+      "tokens": 8192,
+      "model": "[supervisor_model]"
+    }
+  ],
+  "edges": [],
+  "result_nodes": [
+    "Start"
+  ],
+  "pool": "internal",
+  "title": "Extraction review",
+  "description": "Review bounded extraction evidence and propose flags or revisions."
+}

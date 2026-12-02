@@ -1,4 +1,47 @@
-# Tabulairity
+# TabulAIrity 1.4.1.dev11
+
+Complete source and installable release, based on the supplied dev10 installation
+with the pruned-branch repair integrated. Requires Python 3.10 or newer.
+
+## Install or develop
+
+```bash
+python -m pip install --upgrade ./dist/tabulairity-1.4.1.dev11-py3-none-any.whl
+```
+
+For a repository checkout:
+
+```bash
+python -m pip install -e '.[dev]'
+python -m pytest -q
+python -m build
+```
+
+Restart the pipeline process after upgrading. See REPO-UPDATE.md for source
+integration, CHANGELOG.md for scope and VALIDATION.md for verification limits.
+Workbench is optional: `tabulairity-workbench gui` or
+`python -m tabulairity.workbench gui`. The live-run viewer remains separate.
+
+## Retained behavior
+
+The newer scraper, byte decoding, robots policy, metadata and per-node
+sampling temperature remain available. self_eval is intentionally disabled.
+Required nested inputs cannot be supplied by stale values from rejected
+branches. Optional direct recall joins continue collecting their live branches.
+
+OSIN's production collector bypasses cachePage and disables both cache switches
+while processing original article prose. Its approved facts/write-ups and
+provenance are stored afterward. cachePage is a separate generic helper which
+can store article prose when enabled. This release preserves that distinction;
+it does not change OSIN's collector, storage or publication policies.
+
+The full Workbench catalogs and synthetic inputs are included again. Package
+metadata restores JSON-repair and the CLI entry point. PostgreSQL support is
+available through the `postgres` extra. Native PostgreSQL and optional browser
+checks require explicit test environments; see VALIDATION.md.
+
+## Existing usage documentation
+
 
 **TabulAIrity** is a Python framework designed for the extraction of structured tabular data from unstructured text using **Conversational Data Extraction Networks (CDENs)**.
 
@@ -147,3 +190,6 @@ optimized_history = si.iteratePrompt(
 
 Slide Deck:
 [Slide Deck](https://docs.google.com/presentation/d/1A5SZgjTdp4PyHzKldXnDUMtvnwshi2Yv1uGauso26ZQ)
+
+
+Cache policy: independent `useCache`/`writeCache` switches and optional CDEN `cache` cells are documented in [the migration handover](docs/cache-policy-migration.md). Article fetching defaults to respecting robots.txt. Cache flags do not disable workbench workflows or its separate run recorder. Use the core walker API when inputs and results must remain transient.

@@ -1,7 +1,2 @@
-litellm
-cohere
-tiktoken
-pandas
-networkx
-osmnx
-matplotlib
+# Install the complete package and its declared dependencies.
+.

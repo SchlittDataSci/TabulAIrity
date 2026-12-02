@@ -1,0 +1,115 @@
+{
+  "nodes": [
+    {
+      "key": "Start",
+      "prompt": "recall: ready",
+      "persona": "",
+      "fx": "pass",
+      "tokens": 1
+    },
+    {
+      "key": "intent",
+      "prompt": "Infer the likely intent of this prompt revision request. Distinguish the explicit intent from your guesses and name ambiguities.\n[request]\n[validation_feedback]",
+      "persona": "You develop simple, evidence-grounded data extraction workflows.",
+      "fx": "pass",
+      "tokens": 2000,
+      "model": "[assistant_model]"
+    },
+    {
+      "key": "expected_output",
+      "prompt": "Identify the expected output schema and required evidence from this request. Preserve explicit constraints.\n[request]\nIntent analysis:\n[intent]",
+      "persona": "You develop simple, evidence-grounded data extraction workflows.",
+      "fx": "pass",
+      "tokens": 2000,
+      "model": "[assistant_model]"
+    },
+    {
+      "key": "failure_modes",
+      "prompt": "Identify plausible, testable failure modes in the current prompt. Separate observed defects from hypotheses.\n[request]\nIntent: [intent]\nOutput: [expected_output]",
+      "persona": "You develop simple, evidence-grounded data extraction workflows.",
+      "fx": "pass",
+      "tokens": 2000,
+      "model": "[assistant_model]"
+    },
+    {
+      "key": "draft_prompt",
+      "prompt": "[request]\nIntent: [intent]\nExpected output: [expected_output]\nPotential failures: [failure_modes]\n[validation_feedback]\nReturn only the requested prompt revision JSON object.",
+      "persona": "You develop simple, evidence-grounded data extraction workflows.",
+      "fx": "insertJson",
+      "tokens": 8192,
+      "model": "[assistant_model]"
+    },
+    {
+      "key": "alignment",
+      "prompt": "Does the revision preserve the explicit intent, output requirements and bracket variables? Judge against supplied text only. Return exactly yes or no.\nRequest: [request]\nIntent: [intent]\nExpected output: [expected_output]\nDraft: [draft_prompt_raw]",
+      "persona": "You develop simple, evidence-grounded data extraction workflows.",
+      "fx": "getYN",
+      "tokens": 256,
+      "model": "[supervisor_model]"
+    },
+    {
+      "key": "revised_prompt",
+      "prompt": "[request]\nRevise the prior draft because its alignment check failed. Preserve bracket variables and correct the concrete mismatch against the supplied request.\nIntent: [intent]\nExpected output: [expected_output]\nPrior draft: [draft_prompt_raw]\nFailure analysis: [failure_modes]\nReturn only the requested prompt revision JSON object.",
+      "persona": "You develop simple, evidence-grounded data extraction workflows.",
+      "fx": "insertJson",
+      "tokens": 8192,
+      "model": "[assistant_model]"
+    },
+    {
+      "key": "revised_alignment",
+      "prompt": "Does this revised draft align with the explicit intent, output requirements and bracket variables? Return exactly yes or no.\nRequest: [request]\nIntent: [intent]\nExpected output: [expected_output]\nRevision: [revised_prompt_raw]",
+      "persona": "You develop simple, evidence-grounded data extraction workflows.",
+      "fx": "getYN",
+      "tokens": 256,
+      "model": "[supervisor_model]"
+    }
+  ],
+  "edges": [
+    {
+      "source": "Start",
+      "target": "intent",
+      "fx": "null"
+    },
+    {
+      "source": "intent",
+      "target": "expected_output",
+      "fx": "null"
+    },
+    {
+      "source": "expected_output",
+      "target": "failure_modes",
+      "fx": "null"
+    },
+    {
+      "source": "failure_modes",
+      "target": "draft_prompt",
+      "fx": "null"
+    },
+    {
+      "source": "draft_prompt",
+      "target": "alignment",
+      "fx": "null"
+    },
+    {
+      "source": "alignment",
+      "target": "revised_prompt",
+      "fx": "isNo"
+    },
+    {
+      "source": "revised_prompt",
+      "target": "revised_alignment",
+      "fx": "null"
+    }
+  ],
+  "result_nodes": [
+    "revised_prompt",
+    "draft_prompt"
+  ],
+  "check_nodes": [
+    "alignment",
+    "revised_alignment"
+  ],
+  "pool": "internal",
+  "title": "Prompt improvement",
+  "description": "Infer intent, expected outputs and failure modes; draft, check and revise a prompt."
+}

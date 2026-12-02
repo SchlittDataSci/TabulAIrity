@@ -1,0 +1,2 @@
+type,key,source,target,fx,persona,prompt,tokens,cache
+node,Start,,,pass,Summarise the supplied approved facts.,[approved_summary],2000,true

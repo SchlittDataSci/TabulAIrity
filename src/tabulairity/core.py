@@ -32,13 +32,14 @@ from uuid import uuid4
 import inspect
 from dataclasses import replace
 from contextvars import copy_context
-from functools import partial
+from functools import partial, wraps
 from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
-from contextlib import nullcontext
+from contextlib import nullcontext, contextmanager
 from urllib.parse import urlsplit
 
-from .runtime import WalkContext, WalkControl, walk_context
+from .runtime import (WalkContext, WalkControl, walk_context, cache_policy,
+                      private_diagnostics, safe_error)
 from .expansion import (expandIterable, expandIterableAsync, cleanIterable,
                         chatNetInputKeys, _joined_child, _join_parent_results)
 
@@ -52,7 +53,7 @@ _viz_walk_active = 0  # depth counter: >0 when inside walkChatNet/Async, used to
 
 def _viz_emit(event_type: str, payload: dict):
     """Lazy viz emit — no-op when viz is off, never raises."""
-    if not _viz_enabled:
+    if not _viz_enabled or private_diagnostics():
         return
     try:
         from .visualization import viz_emit as _ve
@@ -63,6 +64,8 @@ def _viz_emit(event_type: str, payload: dict):
 
 def _viz_dispatch(name, *args, **kwargs):
     """The legacy visualization remains optional and cannot fail a walk."""
+    if private_diagnostics():
+        return
     try:
         from . import visualization
         getattr(visualization, name)(*args, **kwargs)
@@ -110,8 +113,71 @@ cacheConfig = {
 
 # Global connection pool
 _connectionPool = None
+_cache_init_lock = threading.RLock()
 useCache = True
+writeCache = True
 config = dict()
+
+def _cacheBool(value, label, *, blank=False):
+    if blank and (value is None or (not isinstance(value, (str, dict, list)) and pd.isna(value))
+                  or (isinstance(value, str) and not value.strip())):
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in {'true', 'false'}:
+        return value.strip().lower() == 'true'
+    raise ValueError(f'{label}: expected true or false')
+
+
+@contextmanager
+def cachePolicy(*, useCache=None, writeCache=None):
+    """Scope independent cache operations. A disabled parent cannot be re-enabled."""
+    parent = cache_policy.get()
+    read = (parent[0] if parent is not None else globals()['useCache']) if useCache is None else _cacheBool(useCache, 'useCache')
+    write = (parent[1] if parent is not None else globals()['writeCache']) if writeCache is None else _cacheBool(writeCache, 'writeCache')
+    read = _cacheBool(read, 'useCache')
+    write = _cacheBool(write, 'writeCache')
+    if parent is not None:
+        read, write = parent[0] and read, parent[1] and write
+    token = cache_policy.set((read, write))
+    try:
+        yield read, write
+    finally:
+        cache_policy.reset(token)
+
+
+def _nodeCacheDisabled(G, node):
+    data = G.nodes[node]
+    label = f"Graph {G.graph.get('name', '<unnamed>')!r}, node {node!r}: cache"
+    if _cacheBool(data.get('cache'), label, blank=True) is False:
+        return True
+    for parent in data.get('_cache_parents', ()):
+        if parent not in G:
+            # A Start-only/subgraph view may omit a welded parent. Fail closed.
+            return True
+        if _cacheBool(G.nodes[parent].get('cache'), f'Node {parent!r}: cache', blank=True) is False:
+            return True
+    return False
+
+
+def _cacheControlled(fn):
+    # Signatures declare policy kwargs, but policy never travels to providers.
+    if inspect.iscoroutinefunction(fn):
+        @wraps(fn)
+        async def wrapped(*args, **kwargs):
+            with cachePolicy(useCache=kwargs.get('useCache'), writeCache=kwargs.get('writeCache')):
+                return await fn(*args, **kwargs)
+    else:
+        @wraps(fn)
+        def wrapped(*args, **kwargs):
+            with cachePolicy(useCache=kwargs.get('useCache'), writeCache=kwargs.get('writeCache')):
+                return fn(*args, **kwargs)
+    return wrapped
+
+
+def _effectiveCachePolicy():
+    return cache_policy.get() or (_cacheBool(useCache, 'useCache'), _cacheBool(writeCache, 'writeCache'))
+
 
 #########################################
 #                                       #
@@ -150,10 +216,9 @@ def initCachePool(cacheConfigOverride=None):
                 password=cacheConfig['password']
             )
             print(f"[Cache] PostgreSQL initialized: {cacheConfig['database']}@{cacheConfig['host']}:{cacheConfig['port']}")
-            purgeOldCache(days=cacheConfig.get('retentionDays', 14))
             return True
         except Exception as e:
-            print(f"[Cache] PostgreSQL connection failed: {e}")
+            print("[Cache] PostgreSQL connection failed")
             print("[Cache] Falling back to SQLite")
             cacheConfig['backend'] = 'sqlite'
             return initDbSQLite()
@@ -162,19 +227,28 @@ def initCachePool(cacheConfigOverride=None):
 
 
 def getConnection():
-    """Get connection from pool"""
+    """Acquire and initialize only the versioned digest/response store."""
     global _connectionPool
-    
-    if cacheConfig['backend'] == 'postgres':
-        if _connectionPool is None:
-            if not initCachePool():
-                raise Exception("Cache pool not initialized")
-        if cacheConfig['backend'] != 'postgres':
-            return sqlite3.connect(cacheDatabase, timeout=120)
-        return _connectionPool.getconn()
-    else:
-        # SQLite connection
-        return sqlite3.connect(cacheDatabase, timeout=120)
+    if cacheConfig['backend'] == 'postgres' and _connectionPool is None:
+        with _cache_init_lock:
+            if _connectionPool is None and not initCachePool():
+                raise RuntimeError('Cache initialization failed')
+    conn = (_connectionPool.getconn() if cacheConfig['backend'] == 'postgres'
+            else sqlite3.connect(cacheDatabase, timeout=120))
+    try:
+        cursor = conn.cursor()
+        timestamp_type = 'TIMESTAMPTZ' if cacheConfig['backend'] == 'postgres' else 'DATETIME'
+        with _cache_init_lock:
+            cursor.execute(f"""CREATE TABLE IF NOT EXISTS cache_v2 (
+                hash TEXT PRIMARY KEY, response TEXT NOT NULL,
+                timestamp {timestamp_type} NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            conn.commit()
+        cursor.close()
+        return conn
+    except Exception:
+        conn.rollback()
+        returnConnection(conn)
+        raise
 
 
 def returnConnection(conn):
@@ -183,7 +257,10 @@ def returnConnection(conn):
     
     if cacheConfig['backend'] == 'postgres':
         if _connectionPool:
-            _connectionPool.putconn(conn)
+            try:
+                conn.rollback()
+            finally:
+                _connectionPool.putconn(conn)
     else:
         # SQLite connection
         if conn:
@@ -191,7 +268,9 @@ def returnConnection(conn):
 
 
 def cacheGet(queryHash):
-    """Retrieve cached result by hash"""
+    """Retrieve a non-expired permitted response by digest."""
+    if not _effectiveCachePolicy()[0]:
+        return None
     conn = None
     try:
         conn = getConnection()
@@ -199,13 +278,13 @@ def cacheGet(queryHash):
         
         if cacheConfig['backend'] == 'postgres':
             cursor.execute(
-                "SELECT response FROM cache WHERE hash = %s",
-                (queryHash,)
+                "SELECT response FROM cache_v2 WHERE hash = %s AND timestamp >= NOW() - (%s * INTERVAL '1 day')",
+                (queryHash, cacheConfig.get('retentionDays', 14))
             )
         else:
             cursor.execute(
-                "SELECT response FROM cache WHERE hash = ?",
-                (queryHash,)
+                "SELECT response FROM cache_v2 WHERE hash = ? AND timestamp >= datetime('now', '-' || ? || ' days')",
+                (queryHash, cacheConfig.get('retentionDays', 14))
             )
         
         row = cursor.fetchone()
@@ -223,7 +302,9 @@ def cacheGet(queryHash):
 
 
 def cacheSet(queryHash, query, result):
-    """Store query result in cache"""
+    """Store digest and permitted response; query is a discarded legacy argument."""
+    if not _effectiveCachePolicy()[1]:
+        return False
     conn = None
     try:
         conn = getConnection()
@@ -231,17 +312,17 @@ def cacheSet(queryHash, query, result):
         
         if cacheConfig['backend'] == 'postgres':
             cursor.execute("""
-                INSERT INTO cache (hash, query, response, timestamp)
-                VALUES (%s, %s, %s, NOW())
+                INSERT INTO cache_v2 (hash, response, timestamp)
+                VALUES (%s, %s, NOW())
                 ON CONFLICT (hash) 
                 DO UPDATE SET 
                     response = EXCLUDED.response,
                     timestamp = NOW()
-            """, (queryHash, str(query), json.dumps(result)))
+            """, (queryHash, json.dumps(result)))
         else:
             cursor.execute(
-                "INSERT OR REPLACE INTO cache (hash, query, response) VALUES (?, ?, ?)",
-                (queryHash, str(query), json.dumps(result))
+                "INSERT OR REPLACE INTO cache_v2 (hash, response) VALUES (?, ?)",
+                (queryHash, json.dumps(result))
             )
         
         conn.commit()
@@ -270,9 +351,9 @@ def purgeOldCache(days=14, vacuum=False):
         conn = getConnection()
         cursor = conn.cursor()
         if cacheConfig['backend'] == 'postgres':
-            cursor.execute("DELETE FROM cache WHERE timestamp < NOW() - (%s * INTERVAL '1 day')", (days,))
+            cursor.execute("DELETE FROM cache_v2 WHERE timestamp < NOW() - (%s * INTERVAL '1 day')", (days,))
         else:
-            cursor.execute("DELETE FROM cache WHERE timestamp < datetime('now', '-' || ? || ' days')", (days,))
+            cursor.execute("DELETE FROM cache_v2 WHERE timestamp < datetime('now', '-' || ? || ' days')", (days,))
         deleted = cursor.rowcount
         conn.commit()
         # PostgreSQL autovacuum normally handles reclamation. Explicit vacuum
@@ -283,19 +364,19 @@ def purgeOldCache(days=14, vacuum=False):
                     previous = conn.autocommit
                     try:
                         conn.autocommit = True
-                        cursor.execute('VACUUM ANALYZE cache')
+                        cursor.execute('VACUUM ANALYZE cache_v2')
                     finally:
                         conn.autocommit = previous
                 else:
                     conn.execute('VACUUM')
             except Exception as exc:
                 conn.rollback()
-                print(f'[Cache] Entries expired; optional vacuum failed: {exc}')
+                print(f'[Cache] Entries expired; optional vacuum failed: {type(exc).__name__}')
         if deleted:
             print(f'[Cache] Purged {deleted} entries older than {days} days')
         return deleted
     except Exception as exc:
-        print(f'[Cache] Purge error: {exc}')
+        print(f'[Cache] Purge error: {type(exc).__name__}')
         if conn is not None:
             conn.rollback()
         return 0
@@ -314,24 +395,24 @@ def cacheStats():
         cursor = conn.cursor()
         
         # Total entries
-        cursor.execute("SELECT COUNT(*) FROM cache")
+        cursor.execute("SELECT COUNT(*) FROM cache_v2")
         total = cursor.fetchone()[0]
         
         # Entries from last 24 hours
         if cacheConfig['backend'] == 'postgres':
             cursor.execute("""
-                SELECT COUNT(*) FROM cache
+                SELECT COUNT(*) FROM cache_v2
                 WHERE timestamp > NOW() - INTERVAL '1 day'
             """)
         else:
             cursor.execute("""
-                SELECT COUNT(*) FROM cache
+                SELECT COUNT(*) FROM cache_v2
                 WHERE timestamp > datetime('now', '-1 day')
             """)
         recent = cursor.fetchone()[0]
         
         # Oldest entry
-        cursor.execute("SELECT MIN(timestamp) FROM cache")
+        cursor.execute("SELECT MIN(timestamp) FROM cache_v2")
         oldest = cursor.fetchone()[0]
         
         cursor.close()
@@ -344,7 +425,7 @@ def cacheStats():
         }
         
     except Exception as e:
-        print(f"[Cache] Stats error: {e}")
+        print(f"[Cache] Stats error: {type(e).__name__}")
         return None
     finally:
         if conn:
@@ -357,7 +438,7 @@ def cacheStats():
 #                                       #
 #########################################
 
-cacheDatabase = 'TabulAIrityCache.db'
+cacheDatabase = os.environ.get('TABULAIRITY_SQLITE_CACHE_PATH', 'TabulAIrityCache.db')
 
 def initDbSQLite():
     """Initialize SQLite database as fallback"""
@@ -373,34 +454,28 @@ def initDbSQLite():
             cursor.execute("PRAGMA mmap_size = 30000000000")
             
             cursor.execute('''
-                CREATE TABLE IF NOT EXISTS cache (
+                CREATE TABLE IF NOT EXISTS cache_v2 (
                     hash TEXT PRIMARY KEY,
-                    query TEXT,
-                    response TEXT,
-                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+                    response TEXT NOT NULL,
+                    timestamp DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
             
             cursor.execute('''
-                CREATE INDEX IF NOT EXISTS idx_cache_hash ON cache(hash)
+                CREATE INDEX IF NOT EXISTS idx_cache_v2_hash ON cache_v2(hash)
             ''')
             
             conn.commit()
         
-        purgeOldCache(days=cacheConfig.get('retentionDays', 14))
         print(f"[Cache] SQLite initialized: {cacheDatabase}")
         return True
         
     except Exception as e:
-        print(f"[Cache] SQLite initialization error: {e}")
+        print(f"[Cache] SQLite initialization error: {type(e).__name__}")
         return False
 
 
-# Initialize cache on import
-if POSTGRES_AVAILABLE and cacheConfig['backend'] == 'postgres':
-    initCachePool()
-else:
-    initDbSQLite()
+# Cache connections and schema initialization are lazy.
 
 
 #########################################
@@ -474,7 +549,7 @@ def prepEnvironment():
     JSON dict/list values (ROUTE_KEYS etc.) are stored as-is and parsed
     at point of use via json.loads().
     """
-    credentialsRef = 'config/environment_args.txt'
+    credentialsRef = os.environ.get('TABULAIRITY_ENV_ARGS_PATH', 'config/environment_args.txt')
     if os.path.exists(credentialsRef):
         with open(credentialsRef) as f:
             parsed = _parseEnvLines(f.readlines())
@@ -483,12 +558,16 @@ def prepEnvironment():
     else:
         print("[Config] Environment args not found. Using defaults.")
 
-    configRef = 'config/config.txt'
+    configRef = os.environ.get('TABULAIRITY_CONFIG_PATH', 'config/config.txt')
     if os.path.exists(configRef):
         with open(configRef) as f:
             parsed = _parseEnvLines(f.readlines())
         for arg, value in parsed.items():
             config[arg] = value
+
+    service_path = os.environ.get('TABULAIRITY_SERVICE_ACCOUNT_PATH')
+    if service_path:
+        config['g_service_json_path'] = service_path
 
 
 # prepEnvironment must run before endpoint is assigned so LITELLM_URL is available
@@ -546,7 +625,7 @@ def _readModelRoutes(path):
 def _refreshLocalModelRoutes():
     """Refresh the working-directory table when it changes; caller holds the lock."""
     global _localModelRoutes, _localRoutesStamp
-    path = os.path.abspath('config/model_routes.csv')
+    path = os.path.abspath(os.environ.get('TABULAIRITY_MODEL_ROUTES_PATH', 'config/model_routes.csv'))
     try:
         stat = os.stat(path)
         stamp = (path, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
@@ -560,7 +639,7 @@ def _refreshLocalModelRoutes():
             print(f'[Routes] Loaded {len(routes)} local model routes from {path} (highest priority)')
     return _localModelRoutes
 
-def loadModelRoutes(csvPath='config/model_routes.csv'):
+def loadModelRoutes(csvPath=os.environ.get('TABULAIRITY_MODEL_ROUTES_PATH', 'config/model_routes.csv')):
     """Load CSV routes, giving local config/model_routes.csv highest priority.
 
     Expected columns: model, route, ip
@@ -573,7 +652,7 @@ def loadModelRoutes(csvPath='config/model_routes.csv'):
     """
     global _modelRoutes, _localRoutesStamp
     path = os.path.abspath(os.fspath(csvPath))
-    localPath = os.path.abspath('config/model_routes.csv')
+    localPath = os.path.abspath(os.environ.get('TABULAIRITY_MODEL_ROUTES_PATH', 'config/model_routes.csv'))
     with _routeLock:
         if path == localPath:
             _modelRoutes = None
@@ -728,6 +807,7 @@ def nestChatNets(upstream, downstream, upstreamNode, *, startKey=None, prefix=No
     result = deepcopy(upstream)
     child = nx.relabel_nodes(deepcopy(downstream), mapping, copy=True)
     for _, data in child.nodes(data=True):
+        data['_cache_parents'] = tuple(mapping.get(n, n) for n in data.get('_cache_parents', ())) + tuple(upstream.nodes[upstreamNode].get('_cache_parents', ())) + (upstreamNode,)
         for field in ('prompt', 'persona'):
             data[field] = rewrite(data.get(field, ''))
     for _, _, data in child.edges(data=True):
@@ -856,6 +936,12 @@ def buildChatNet(script, show=False):
     # DataFrame, so graph construction must not mutate it in place.
     script = script.copy()
     viz_script = script.copy(deep=True)
+    graph_name = script.attrs.get('name', '<unnamed>')
+    if 'cache' not in script:
+        script['cache'] = None
+    script['cache'] = pd.Series([
+        _cacheBool(row.get('cache'), f"Graph {graph_name!r}, node {row.get('key')!r}, row {index}: cache", blank=True)
+        for index, row in script.iterrows()], index=script.index, dtype=object)
     script['fx'] = script['fx'].fillna('null')
     script['prompt'] = script['prompt'].fillna('')
     if 'self_eval' not in script.columns:
@@ -876,11 +962,43 @@ def buildChatNet(script, show=False):
         return parsed
     for column in ('extra_params', 'fx_params'):
         script[column] = script[column].apply(parseParams) if column in script else None
+
+    # Optional per-node sampling temperature. Blank means "server default" and
+    # keeps the cache identity of rows written before this column existed.
+    def parseTemperature(val, key):
+        if val is None or (isinstance(val, float) and pd.isna(val)) or str(val).strip() == '':
+            return None
+        try:
+            value = float(val)
+        except (TypeError, ValueError):
+            raise ValueError(f'Node {key!r}: temperature must be a number or blank') from None
+        if not 0.0 <= value <= 2.0:
+            raise ValueError(f'Node {key!r}: temperature must be between 0 and 2')
+        return value
+    if 'temperature' in script:
+        script['temperature'] = pd.Series(
+            [parseTemperature(row['temperature'], row.get('key')) for _, row in script.iterrows()],
+            index=script.index, dtype=object)
+    else:
+        script['temperature'] = None
+    for _, row in script.iterrows():
+        if row['temperature'] is not None and isinstance(row['extra_params'], dict) \
+                and 'temperature' in row['extra_params']:
+            raise ValueError(f"Node {row.get('key')!r}: set temperature in the temperature column "
+                             'or in extra_params, not both')
     for column, default in [('persona', ''), ('tokens', 2000)]:
         if column not in script:
             script[column] = default
-    script['self_eval'] = script['self_eval'].apply(
+    # self_eval is deprecated and ignored. The column is still read so older CDENs load, and
+    # a CDEN that switches it on gets one notice; no node is ever checked or pruned by it.
+    requested = script['self_eval'].apply(
         lambda value: value is True or str(value).strip().lower() in {'true', 'yes', '1'})
+    if bool(requested.any()):
+        import warnings
+        nodes = ", ".join(str(k) for k in script.loc[requested, 'key'].tolist()[:5])
+        warnings.warn(f"Graph {graph_name!r}: self_eval is deprecated and ignored (set on: {nodes}). "
+                      "Remove the column or leave it blank.", FutureWarning, stacklevel=2)
+    script['self_eval'] = False
 
     script['model'] = script['model'].fillna(modelName)
     script['tokens'] = script['tokens'].fillna(2000)
@@ -889,6 +1007,14 @@ def buildChatNet(script, show=False):
     chatNodes = script[script.type == 'node']
     _validateReservedNodeNames(chatNodes)
     G = nx.MultiDiGraph()
+    G.graph['name'] = '' if graph_name == '<unnamed>' else graph_name
+
+    def cacheParents(value):
+        if value is None or (isinstance(value, float) and pd.isna(value)):
+            return ()
+        if not isinstance(value, (list, tuple)) or not all(isinstance(n, str) for n in value):
+            raise ValueError('Serialized cache parents must be a list of node names')
+        return tuple(value)
 
     nodesParsed = [(row['key'],
                     {'prompt': row['prompt'],
@@ -898,7 +1024,10 @@ def buildChatNet(script, show=False):
                      'self_eval': row['self_eval'],
                      'model': row['model'],
                      'extra_params': row['extra_params'],
-                     'fx_params': row['fx_params']}) for index, row in chatNodes.T.items()]
+                     'temperature': row['temperature'],
+                     'fx_params': row['fx_params'],
+                     'cache': row['cache'],
+                     '_cache_parents': cacheParents(row.get('_cache_parents'))}) for index, row in chatNodes.T.items()]
 
     G.add_nodes_from(nodesParsed)
 
@@ -1196,6 +1325,9 @@ async def _executeNode(currentNode, G, chatVars, fxStore, verbosity, semaphore, 
     data = G.nodes[currentNode]
     context = replace(context, node=currentNode, graph=G,
                       model=insertChatVars(data.get('model', modelName), chatVars))
+    denied = _nodeCacheDisabled(G, currentNode)
+    policy = _effectiveCachePolicy()
+    policyToken = cache_policy.set((False, False) if denied else policy)
     token = walk_context.set(context)
     started = perf_counter()
     errors, children = [], []
@@ -1203,7 +1335,10 @@ async def _executeNode(currentNode, G, chatVars, fxStore, verbosity, semaphore, 
     response = ''
     try:
         await context.checkpoint()
-        prompt = insertChatVars(data.get('prompt', ''), chatVars)
+        template = data.get('prompt', '')
+        if isinstance(template, str) and template.startswith('recall:'):
+            template = _dropPrunedRecallVars(template, G, chatVars)
+        prompt = insertChatVars(template, chatVars)
         persona = insertChatVars(data.get('persona', ''), chatVars)
         context.emit('node_start', node=currentNode, prompt=prompt, persona=persona,
                      model=context.model, fx=data.get('fx', 'null'))
@@ -1219,17 +1354,10 @@ async def _executeNode(currentNode, G, chatVars, fxStore, verbosity, semaphore, 
                 # releasing it, so recursive walks cannot starve their children.
                 response = await _limitedInference(context, askChatQuestion,
                     prompt, persona, model=context.model, tokens=data.get('tokens', 2000),
-                    extra_params=data.get('extra_params'), timeout=timeout,
-                    budget=max(1500, getPromptTimeout(timeout) + 300))
+                    extra_params=data.get('extra_params'), temperature=data.get('temperature'),
+                    timeout=timeout, budget=max(1500, getPromptTimeout(timeout) + 300))
             chatVars[currentNode + '_prompt'] = prompt
             chatVars[currentNode + '_raw'] = response
-        if data.get('self_eval', False):
-            useful = await _limitedInference(context, isUseful, prompt, response)
-            if not useful:
-                context.emit('node_rejected', node=currentNode, elapsed=perf_counter()-started)
-                if cid is not None:
-                    _viz_dispatch('viz_notify_node_error', cid, currentNode, 'self_eval rejected response', trace=list(context.path), run_id=context.execution_id)
-                return [], []
         await context.checkpoint()
         cleaned = await _callChatFx(data.get('fx', 'null'), response, chatVars,
                                     data.get('fx_params'), context, source=currentNode)
@@ -1246,10 +1374,10 @@ async def _executeNode(currentNode, G, chatVars, fxStore, verbosity, semaphore, 
                              fx=edge.get('fx', 'null'), opened=str(opened).lower() == 'true')
                 if str(opened).lower() == 'true':
                     children.append(target)
-                    if verbosity:
+                    if verbosity and not private_diagnostics():
                         showIfValid(insertChatVars(edge.get('prompt', ''), chatVars))
             except Exception as exc:
-                errors.append({edgeName: str(exc), 'type': 'edge'})
+                errors.append({edgeName: safe_error(exc), 'type': 'edge'})
         context.emit('node_complete', node=currentNode, prompt=prompt, persona=persona,
                      raw=response, output=cleaned, elapsed=perf_counter()-started,
                      output_length=len(str(response)), fx=data.get('fx', 'null'))
@@ -1257,7 +1385,7 @@ async def _executeNode(currentNode, G, chatVars, fxStore, verbosity, semaphore, 
             _viz_dispatch('viz_notify_prompt_response', cid, currentNode, str(prompt), str(response), str(cleaned),
                 persona=str(persona), fx=str(data.get('fx','null')), fullPrompt=str(prompt), trace=list(context.path), run_id=context.execution_id)
             _viz_dispatch('viz_notify_node_complete', cid, currentNode, str(response), str(cleaned), trace=list(context.path), run_id=context.execution_id)
-        if verbosity:
+        if verbosity and not private_diagnostics():
             print(f"   <<< {currentNode}: {str(cleaned)[:150]}")
         return sorted(set(children), reverse=True), errors
     except asyncio.CancelledError:
@@ -1265,21 +1393,23 @@ async def _executeNode(currentNode, G, chatVars, fxStore, verbosity, semaphore, 
             chatVars.timedOut = True
         raise
     except Exception as exc:
-        errors.append({currentNode: str(exc), 'type': 'node'})
-        context.emit('node_error', node=currentNode, error=str(exc), raw=response,
+        errors.append({currentNode: safe_error(exc), 'type': 'node'})
+        context.emit('node_error', node=currentNode, error=safe_error(exc), raw=response,
                      elapsed=perf_counter()-started)
         if cid is not None:
             try:
                 from .visualization import viz_notify_node_error
-                viz_notify_node_error(cid, currentNode, str(exc), trace=list(context.path), run_id=context.execution_id)
+                viz_notify_node_error(cid, currentNode, safe_error(exc), trace=list(context.path), run_id=context.execution_id)
             except Exception:
                 pass
         return [], errors
     finally:
         walk_context.reset(token)
+        cache_policy.reset(policyToken)
 
 
-def processNodeStep(currentNode, G, chatVars, fxStore, verbosity, timeout=None):
+@_cacheControlled
+def processNodeStep(currentNode, G, chatVars, fxStore, verbosity, timeout=None, *, useCache=None, writeCache=None):
     """Compatibility entry point for a single synchronous node step."""
     async def run():
         slots = asyncio.Semaphore(1)
@@ -1355,6 +1485,47 @@ class _NodeVariables(dict):
             for key in self.deleted:
                 target.pop(key, None)
             target.update(self.writes)
+
+
+def _isRecallNode(G, node):
+    return str(G.nodes[node].get('prompt', '')).startswith('recall:')
+
+
+def _optionalRecallVars(G, node, values):
+    """Only direct recall-prompt reads may be absent after branch pruning.
+
+    Expansion inputs, model/persona selection and edge reads remain required.
+    In particular an expansion's recall prompt does not make its child's
+    inherited input dependencies optional. Dynamic references stay conservative.
+    """
+    data = G.nodes[node]
+    prompt = data.get('prompt', '')
+    if (not _isRecallNode(G, node) or data.get('fx') == 'expandIterable'
+            or re.search(r'\[[^\]\n]*\[', prompt)):
+        return set()
+    refs = set(_resolveChatTemplate(prompt, values)[1])
+    required = set()
+    for text in (data.get('persona', ''), data.get('model', '')):
+        required.update(_resolveChatTemplate(text, values)[1])
+    for _, _, edge in G.out_edges(node, data=True):
+        for field in ('prompt', 'persona', 'model'):
+            required.update(_resolveChatTemplate(edge.get(field, ''), values)[1])
+    return refs - required
+
+
+def _dropPrunedRecallVars(template, G, chatVars):
+    """Empty only optional reads whose producers the scheduler proved pruned.
+
+    The marker is snapshot metadata, never an output variable. Missing, failed
+    and still-running producers are not mistaken for deliberate pruning.
+    """
+    optional = getattr(chatVars, 'prunedRecallVars', ())
+    def drop(match):
+        key = match.group(1)
+        if key in optional:
+            return ''
+        return match.group(0)
+    return re.sub(r'\[([^\[\]\n]+)\]', drop, template)
 
 
 def _chatVarProducer(key, G):
@@ -1448,9 +1619,7 @@ def buildChatNetDependencies(G, varStore=None, fxStore=None, *, _joinedPlans=Non
             # Custom callables may read chatVars without bracket references.
             for ancestor in nx.ancestors(G, node):
                 depend(ancestor, node, 'order')
-        # self_eval may reject the node after inference, before any edges open.
-        # All descendants must await that decision even on unconditional paths.
-        if data.get('self_eval', False) or dynamic or fx == 'mergeJson' or opaque or opaqueEdges:
+        if dynamic or fx == 'mergeJson' or opaque or opaqueEdges:
             for descendant in nx.descendants(G, node):
                 depend(node, descendant, 'barrier')
 
@@ -1488,11 +1657,13 @@ async def process_one_node(node, G, chatVars, fxStore, verbosity, semaphore, wor
     return await _executeNode(node, G, chatVars, fxStore, verbosity, semaphore, timeout)
 
 
+@_cacheControlled
 async def walkChatNetAsync(G, fxStore=None, varStore=None, verbosity=1, numWorkers=4, tolerant=False,
-                           timeout=None, *, chatNets=None, observer=None, control=None):
+                           timeout=None, *, chatNets=None, observer=None, control=None,
+                           useCache=None, writeCache=None):
     """Schedule ready nodes on each completion, with inferred dependencies.
 
-    Conditional edges and self_eval retain pruning across every descendant.
+    Conditional edges retain pruning across every descendant.
     Dynamic templates and unknown variable writers are conservative barriers.
     Nodes execute at most once. Failures stop new dispatches by default; running
     nodes are drained. Tolerant mode continues independent reachable branches.
@@ -1515,6 +1686,8 @@ async def walkChatNetAsync(G, fxStore=None, varStore=None, verbosity=1, numWorke
                 pass
         if isinstance(numWorkers, bool) or not isinstance(numWorkers, int) or numWorkers < 1:
             raise ValueError('numWorkers must be a positive integer')
+        for node, data in G.nodes(data=True):
+            _cacheBool(data.get('cache'), f"Graph {G.graph.get('name', '<unnamed>')!r}, node {node!r}: cache", blank=True)
         timeout = getPromptTimeout(timeout)
         if isinstance(varStore, pd.Series):
             chatVars = varStore.to_dict()
@@ -1536,6 +1709,8 @@ async def walkChatNetAsync(G, fxStore=None, varStore=None, verbosity=1, numWorke
         contextToken = walk_context.set(context)
     
         settled, failed, children, running = set(), set(), {}, {}
+        failedEdgeTargets = set()
+        startReach = ({'Start'} | nx.descendants(G, 'Start')) if 'Start' in G else set()
         dispatched = 0
         errors = []
         stopped = False
@@ -1555,6 +1730,16 @@ async def walkChatNetAsync(G, fxStore=None, varStore=None, verbosity=1, numWorke
             while True:
                 await context.checkpoint()
                 active = _possibleChatNodes(G, settled, children)
+                failureRoots = failed | failedEdgeTargets
+                cutByFailure = set(failureRoots).union(*(nx.descendants(G, f) for f in failureRoots))
+                pruned = (startReach - active) - cutByFailure
+                # Initial/ancestor values cannot masquerade as outputs of a
+                # producer whose branch was rejected in this walk. This also
+                # keeps stale values out of child snapshots and final joins.
+                if pruned:
+                    for key in list(chatVars):
+                        if _chatVarProducer(key, G) in pruned:
+                            chatVars.pop(key)
                 overlay = buildChatNetDependencies(G, chatVars, fxStore, _joinedPlans=joinedPlans)
                 G.graph['dependency_graph'] = overlay
                 inFlight = {node for node, _ in running.values()}
@@ -1563,10 +1748,19 @@ async def walkChatNetAsync(G, fxStore=None, varStore=None, verbosity=1, numWorke
                 waiting = {}
                 refreshNeeded = False
                 if not stopped:
+                    # Pruned means cut off by a rejected edge: a node
+                    # reachable from Start in the full graph, not reachable now, and not
+                    # downstream of a failure. Recall joins read only such branches as empty.
                     for node in pending:
                         blockers = []
+                        optional = _optionalRecallVars(G, node, chatVars)
                         for producer, _, dep in overlay.in_edges(node, data=True):
                             if 'data' in dep['kinds']:
+                                # A recall join reads a pruned branch as empty. It still
+                                # waits for live branches, and a failed producer still blocks.
+                                if (producer in pruned and dep['variables']
+                                        and dep['variables'] <= optional):
+                                    continue
                                 if producer not in settled or producer in failed or producer not in active:
                                     blockers.append(producer)
                             elif producer in active and producer not in settled:
@@ -1601,6 +1795,8 @@ async def walkChatNetAsync(G, fxStore=None, varStore=None, verbosity=1, numWorke
                             # duplicating/pickling the entire parent snapshot
                             # here adds cost without additional isolation.
                             localVars = _NodeVariables(chatVars, isolateNested=customFx)
+                            localVars.prunedRecallVars = frozenset(
+                                key for key in optional if _chatVarProducer(key, G) in pruned)
                         except Exception as exc:
                             errors.append({node: f'Variable snapshot failed: {exc}', 'type': 'node'})
                             settled.add(node)
@@ -1646,6 +1842,10 @@ async def walkChatNetAsync(G, fxStore=None, varStore=None, verbosity=1, numWorke
                     children[node] = set(childNodes)
                     if any(error.get('type') == 'node' for error in nodeErrors):
                         failed.add(node)
+                    for target in G.successors(node):
+                        if any(error.get('type') == 'edge' and f'{node}-{target}' in error
+                               for error in nodeErrors):
+                            failedEdgeTargets.add(target)
                     if nodeErrors:
                         errors.extend(nodeErrors)
                         if not tolerant:
@@ -1684,9 +1884,10 @@ async def walkChatNetAsync(G, fxStore=None, varStore=None, verbosity=1, numWorke
         _viz_walk_active -= 1
 
 
+@_cacheControlled
 def walkChatNet(G, fxStore=None, varStore=None, verbosity=1, runAsync=False,
                 numWorkers=4, tolerant=False, timeout=None, *, chatNets=None,
-                observer=None, control=None):
+                observer=None, control=None, useCache=None, writeCache=None):
     """Walk a CDEN using the same dependency semantics in both modes.
 
     runAsync=False uses one node worker. In an async application prefer
@@ -1744,13 +1945,14 @@ def _contains_garbage_tokens(value) -> bool:
     return False
 
 
+@_cacheControlled
 def queryToCache(cacheKey,
                  fn,
                  args=(),
                  kwargs=None,
                  maxAttempts=3,
                  tolerant=False,
-                 delay=.05):
+                 delay=.05, *, useCache=None, writeCache=None):
     """Execute a callable with caching.
 
     Parameters
@@ -1766,20 +1968,19 @@ def queryToCache(cacheKey,
     kwargs : dict | None
         Keyword arguments forwarded to *fn*.
     """
-    global useCache
-
     if kwargs is None:
         kwargs = {}
 
     queryHash = getHash(cacheKey)
 
     # --- READ FROM CACHE ---
-    if useCache:
+    read, write = _effectiveCachePolicy()
+    if read:
         cached = cacheGet(queryHash)
         if cached is not None:
             # Never replay cached empty model responses from earlier versions.
-            if cacheKey.startswith(('getChatContent(', 'getYN(')) and (
-                    not isinstance(cached, str) or not cached.strip()):
+            if _contains_garbage_tokens(cached) or (cacheKey.startswith(('getChatContent(', 'getYN(')) and (
+                    not isinstance(cached, str) or not cached.strip())):
                 print('[Cache] Ignoring empty cached inference')
             else:
                 context = walk_context.get()
@@ -1809,29 +2010,59 @@ def queryToCache(cacheKey,
     # --- WRITE TO CACHE ---
     if gotResults:
         if _contains_garbage_tokens(result):
-            print(f"[queryToCache] garbage token(s) detected in model response "
-                  f"for key {cacheKey!r:.80s} - discarding, not caching")
+            print('[Cache] Invalid response discarded')
             return None
-        cacheSet(queryHash, cacheKey, result)
+        if write and result is not None and (not isinstance(result, str) or result.strip()):
+            cacheSet(queryHash, None, result)
 
     return result
 
 
-def scrapePage(url):
-    """Fetch webpage content"""
-    response = requests.get(url)
-    statusCode = response.status_code
-    if statusCode == 200:
-        return response.text
-    else:
-        raise ValueError(f"Page returned status {statusCode}")
+@_cacheControlled
+def scrapePage(url, *, maxDownloadBytes=None, respect_robots_txt=True, useCache=None, writeCache=None):
+    """Fetch HTML through the same robots and redirect gate as article scraping."""
+    response = st.fetchPage(url, respect_robots_txt=respect_robots_txt, maxDownloadBytes=maxDownloadBytes)
+    try:
+        text=response._validated_text if hasattr(response,'_validated_text') else response.text
+        return st.ArticleText(text, respect_robots_txt=respect_robots_txt)
+    finally:
+        response.close()
 
 
-def cachePage(url, maxLen = 100000):
-    """Cached page scraping"""
-    cacheKey = f"st.scrapePageText('{url}',maxLen={maxLen})"
-    result = queryToCache(cacheKey, st.scrapePageText, args=(url,), kwargs={'maxLen': maxLen})
-    return result
+@_cacheControlled
+def cachePage(url, maxLen=100000, *, maxDownloadBytes=None, respect_robots_txt=True, useCache=None, writeCache=None):
+    """Cached clean article text. Check robots even before serving a cache hit."""
+    st.validateRobotsOption(respect_robots_txt)
+    if maxDownloadBytes is not None and (type(maxDownloadBytes) is not int or maxDownloadBytes<=0):
+        raise ValueError('maxDownloadBytes must be a positive integer')
+    if respect_robots_txt:
+        st.checkRobots(url)
+    # Cache an envelope with final URL as fetch provenance, never rendered input.
+    # The override namespace cannot seed an enforcing call's article cache.
+    # v2: envelope also carries page metadata and text from the script-agnostic filter.
+    cacheKey = f"st.scrapePageText('{url}',maxLen={maxLen},v=2)"
+    if not respect_robots_txt:
+        cacheKey += ':robots_override'
+
+    def fetch():
+        text = st.scrapePageText(url, maxLen=maxLen, respect_robots_txt=respect_robots_txt,
+                                 **({'maxDownloadBytes':maxDownloadBytes} if maxDownloadBytes is not None else {}))
+        if not text:
+            return None
+        return {'text': str(text), 'final_url': getattr(text, 'final_url', url),
+                'published_at': getattr(text, 'published_at', None), 'author': getattr(text, 'author', None)}
+
+    result = queryToCache(cacheKey, fetch)
+    if result is None:
+        return st.ArticleText('', respect_robots_txt=respect_robots_txt)
+    if not isinstance(result, dict) or not isinstance(result.get('text'), str):
+        raise ValueError('Invalid cached article envelope')
+    if respect_robots_txt:
+        st.checkRobots(result['final_url'])
+    if maxDownloadBytes is not None and len(result['text'].encode('utf-8'))>maxDownloadBytes:
+        return st.ArticleText('',respect_robots_txt=respect_robots_txt)
+    return st.ArticleText(result['text'], respect_robots_txt=respect_robots_txt,
+                          published_at=result.get('published_at'), author=result.get('author'))
 
 
 _geocoder = Nominatim(
@@ -1855,7 +2086,8 @@ def _geocodeCoordinates(locText):
     return [location.point.latitude, location.point.longitude]
 
 
-def cacheGeocode(locText):
+@_cacheControlled
+def cacheGeocode(locText, *, useCache=None, writeCache=None):
     """Cached geocoding with validation.
 
     Nominatim returns a geopy Location object, but the generic cache stores
@@ -1882,7 +2114,7 @@ def cacheGeocode(locText):
             tolerant=True
         )
     except Exception as e:
-        print(f"[Geocode] Failed on {locText}: {e}")
+        print(f"[Geocode] Failed: {type(e).__name__}")
         return None
 
 
@@ -1899,7 +2131,8 @@ def getLanguageName(code):
     return lang.name if lang else "English"
 
 
-def translateOne(text):
+@_cacheControlled
+def translateOne(text, *, useCache=None, writeCache=None):
     """Translate text to target language"""
     languageName = getLanguageName(targetLanguage)
     translationPersona = f"You are a highly accurate and fluent {languageName} translator."
@@ -1925,10 +2158,11 @@ def getLanguage(text):
     return language
 
 
+@_cacheControlled
 def autoTranslate(dfIn,
                   column,
                   targetLanguage='en',
-                  model=modelName):
+                  model=modelName, *, useCache=None, writeCache=None):
     """Auto-translate DataFrame column"""
     df = dfIn.copy(deep=True)
     langOut = f'{column}_language'
@@ -1974,13 +2208,27 @@ def testRoutes(query='How many Rs are there in strawberry?',
     return working
 
 
+def _completionControls(extra_params, max_retries, require_complete):
+    """Validate controls before either a cache hit or provider execution."""
+    params = dict(extra_params or {})
+    if max_retries is None:
+        max_retries = params.get('max_retries')
+    if require_complete is False and params.get('require_complete') is not None:
+        require_complete = _cacheBool(params['require_complete'], 'require_complete')
+    if type(require_complete) is not bool:
+        raise ValueError('require_complete must be a boolean')
+    if max_retries is not None and (type(max_retries) is not int or max_retries < 0):
+        raise ValueError('max_retries must be a non-negative integer')
+    return max_retries, require_complete
+
+
 def _getChatContentTransport(messages,
                    tokens,
                    modelName,
                    temperature=None,
                    seed=None,
                    timeout=None,
-                   extra_params=None):
+                   extra_params=None, *, max_retries=None, require_complete=False):
     """Get completion from LLM with timeout - FAIL FAST on errors"""
     timeout = getPromptTimeout(timeout)
     modelRoute, ip, apiKey = getModelRoute(modelName)
@@ -1989,8 +2237,13 @@ def _getChatContentTransport(messages,
     # Move standard LiteLLM parameters out of extra_body rather than sending
     # incompatible provider-native fields alongside them.
     provider_params = dict(extra_params or {})
+    max_retries, require_complete = _completionControls(
+        provider_params, max_retries, require_complete)
+    provider_params.pop('max_retries', None)
+    provider_params.pop('require_complete', None)
     # A provider body must not override the destination/model/key selected by CSV.
-    for field in ('model', 'api_base', 'base_url', 'api_key', 'custom_llm_provider'):
+    for field in ('model', 'api_base', 'base_url', 'api_key', 'custom_llm_provider',
+                  'useCache', 'writeCache', 'cache', 'respect_robots_txt'):
         provider_params.pop(field, None)
     reasoning_effort = provider_params.pop('reasoning_effort', None)
     allowed = provider_params.pop('allowed_openai_params', [])
@@ -2005,6 +2258,7 @@ def _getChatContentTransport(messages,
     if reasoning_effort is not None and 'reasoning_effort' not in allowed:
         allowed.append('reasoning_effort')
     standard_params = {'allowed_openai_params': allowed} if allowed else {}
+    if max_retries is not None: standard_params['max_retries']=max_retries
     if reasoning_effort is not None:
         standard_params['reasoning_effort'] = reasoning_effort
 
@@ -2022,6 +2276,8 @@ def _getChatContentTransport(messages,
             **({'extra_body': provider_params} if provider_params else {})
         )
         choice = content.choices[0]
+        if require_complete and getattr(choice,'finish_reason',None) in ('length','max_tokens','max_output_tokens','content_filter'):
+            raise ValueError('Model returned incomplete content; inference not cached')
         cleaned = (choice.message.content or '').strip()
         if not cleaned:
             raise ValueError(
@@ -2034,7 +2290,8 @@ def _getChatContentTransport(messages,
         raise e
 
 
-def getChatContent(messages, tokens, modelName, temperature=None, seed=None, timeout=None, extra_params=None):
+@_cacheControlled
+def getChatContent(messages, tokens, modelName, temperature=None, seed=None, timeout=None, extra_params=None, *, max_retries=None, require_complete=False, useCache=None, writeCache=None):
     """Instrument the transport boundary, including inference inside chatFX."""
     context = walk_context.get()
     slot = context.inference_slot() if context else nullcontext()
@@ -2043,7 +2300,8 @@ def getChatContent(messages, tokens, modelName, temperature=None, seed=None, tim
         if context:
             context.emit('inference_start', model=modelName, tokens=tokens, messages=messages)
         try:
-            result = _getChatContentTransport(messages, tokens, modelName, temperature, seed, timeout, extra_params)
+            result = _getChatContentTransport(messages, tokens, modelName, temperature, seed, timeout, extra_params,
+                max_retries=max_retries,require_complete=require_complete)
         except Exception as exc:
             if context: context.emit('inference_error', model=modelName, error=str(exc), elapsed=perf_counter()-start)
             raise
@@ -2053,6 +2311,7 @@ def getChatContent(messages, tokens, modelName, temperature=None, seed=None, tim
         return result
 
 
+@_cacheControlled
 def askChatQuestion(prompt,
                     persona,
                     model=None,
@@ -2061,13 +2320,13 @@ def askChatQuestion(prompt,
                     temperature=None,
                     seed=None,
                     extra_params=None,
-                    timeout=None):
+                    timeout=None, *, max_retries=None, require_complete=False, useCache=None, writeCache=None):
     """Ask a question to the chat model"""
     if model is None:
         model = modelName
     timeout = getPromptTimeout(timeout)
     # viz: standalone prompt — suppress duplicate entries during graph walks
-    if _viz_enabled and _viz_walk_active == 0:
+    if _viz_enabled and _viz_walk_active == 0 and not private_diagnostics():
         try:
             from .visualization import viz_notify_standalone_prompt
             viz_notify_standalone_prompt(str(prompt)[:500], str(persona)[:200], str(model))
@@ -2086,15 +2345,19 @@ def askChatQuestion(prompt,
 
     # Keep the legacy cache identity. A transport timeout does not change the
     # answer, and changing this token would invalidate existing prompt caches.
+    max_retries, require_complete = _completionControls(
+        extra_params, max_retries, require_complete)
     cacheKey = f"getChatContent({messages},{tokens},'{model}',{temperature},{seed},timeout=600,extra_params={repr(extra_params)})"
+    if require_complete: cacheKey+=':require_complete'
     result = queryToCache(
         cacheKey,
         getChatContent,
         args=(messages, tokens, model),
-        kwargs={'temperature': temperature, 'seed': seed, 'timeout': timeout, 'extra_params': extra_params},
+        kwargs={'temperature': temperature, 'seed': seed, 'timeout': timeout, 'extra_params': extra_params,
+                'max_retries':max_retries,'require_complete':require_complete},
         tolerant=False,
     )
-    if _viz_enabled and _viz_walk_active == 0:
+    if _viz_enabled and _viz_walk_active == 0 and not private_diagnostics():
         try:
             from .visualization import viz_notify_standalone_response
             viz_notify_standalone_response(str(prompt)[:500], str(result)[:500])
@@ -2103,7 +2366,8 @@ def askChatQuestion(prompt,
     return result
 
 
-def getYN(text):
+@_cacheControlled
+def getYN(text, *, useCache=None, writeCache=None):
     """Standardize yes/no answers without converting inference errors to 'no'."""
     label = _stripChatReasoning(str(text)).strip().lower().strip('"\' .!')
     known = {'yes': 'yes', '[yes]': 'yes', 'true': 'yes', 'no': 'no', '[no]': 'no', 'false': 'no'}
@@ -2121,13 +2385,13 @@ def getYN(text):
                                 extra_params=getYNExtraParams)
         answer = answer.strip().lower().replace('"', '')
         if answer not in {'yes', 'no', 'none'}:
-            raise ValueError(f'Invalid getYN response: {answer!r}')
+            raise ValueError('Invalid getYN response')
         return answer
 
     cacheKey = f"getYN({messages!r},model={getYNModel!r},extra_params={getYNExtraParams!r})"
     result = queryToCache(cacheKey, classify)
     if result not in {'yes', 'no', 'none'}:
-        raise ValueError(f'Invalid cached getYN response: {result!r}')
+        raise ValueError('Invalid cached getYN response')
     return result
 
 
@@ -2140,7 +2404,8 @@ def ynToBool(evaluation):
     return result
 
 
-def evaluateAnswer(question, response):
+@_cacheControlled
+def evaluateAnswer(question, response, *, useCache=None, writeCache=None):
     """Evaluate if response answers question"""
     context = walk_context.get()
     helperModel = context.model if context and context.model else modelName
@@ -2156,7 +2421,8 @@ def evaluateAnswer(question, response):
     return result
 
 
-def evaluateAuthor(response):
+@_cacheControlled
+def evaluateAuthor(response, *, useCache=None, writeCache=None):
     """Check if response identifies as AI"""
     context = walk_context.get()
     helperModel = context.model if context and context.model else modelName
@@ -2182,7 +2448,8 @@ def isUseful(question, response):
     return result
 
 
-def getColor(text):
+@_cacheControlled
+def getColor(text, *, useCache=None, writeCache=None):
     """Extract color from text"""
     messages = [
         {'role': 'system',

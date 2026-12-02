@@ -1,0 +1,28 @@
+{
+  "nodes": [
+    {
+      "key": "Start",
+      "fx": "pass",
+      "prompt": "recall: ready",
+      "persona": "",
+      "tokens": 1
+    },
+    {
+      "key": "title",
+      "fx": "pass",
+      "prompt": "recall: [titles_item]",
+      "persona": "",
+      "tokens": 1
+    }
+  ],
+  "edges": [
+    {
+      "source": "Start",
+      "target": "title",
+      "fx": "null"
+    }
+  ],
+  "pool": "samples",
+  "title": "Catalog: item helper",
+  "description": "Child CDEN used by the catalog example; receives titles_item from its parent."
+}

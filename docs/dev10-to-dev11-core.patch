@@ -1,0 +1,110 @@
+--- dev10/tabulairity/core.py
++++ dev11/src/tabulairity/core.py
+@@ -1491,13 +1491,38 @@
+     return str(G.nodes[node].get('prompt', '')).startswith('recall:')
+ 
+ 
++def _optionalRecallVars(G, node, values):
++    """Only direct recall-prompt reads may be absent after branch pruning.
++
++    Expansion inputs, model/persona selection and edge reads remain required.
++    In particular an expansion's recall prompt does not make its child's
++    inherited input dependencies optional. Dynamic references stay conservative.
++    """
++    data = G.nodes[node]
++    prompt = data.get('prompt', '')
++    if (not _isRecallNode(G, node) or data.get('fx') == 'expandIterable'
++            or re.search(r'\[[^\]\n]*\[', prompt)):
++        return set()
++    refs = set(_resolveChatTemplate(prompt, values)[1])
++    required = set()
++    for text in (data.get('persona', ''), data.get('model', '')):
++        required.update(_resolveChatTemplate(text, values)[1])
++    for _, _, edge in G.out_edges(node, data=True):
++        for field in ('prompt', 'persona', 'model'):
++            required.update(_resolveChatTemplate(edge.get(field, ''), values)[1])
++    return refs - required
++
++
+ def _dropPrunedRecallVars(template, G, chatVars):
+-    """Recall joins: a [key] produced by a node of this graph that has no value
+-    (its branch was pruned) reads as empty instead of staying as literal text.
+-    Brackets that name no node output (labels like [yes]) are left alone."""
++    """Empty only optional reads whose producers the scheduler proved pruned.
++
++    The marker is snapshot metadata, never an output variable. Missing, failed
++    and still-running producers are not mistaken for deliberate pruning.
++    """
++    optional = getattr(chatVars, 'prunedRecallVars', ())
+     def drop(match):
+         key = match.group(1)
+-        if key not in chatVars and _chatVarProducer(key, G) is not None:
++        if key in optional:
+             return ''
+         return match.group(0)
+     return re.sub(r'\[([^\[\]\n]+)\]', drop, template)
+@@ -1684,6 +1709,7 @@
+         contextToken = walk_context.set(context)
+     
+         settled, failed, children, running = set(), set(), {}, {}
++        failedEdgeTargets = set()
+         startReach = ({'Start'} | nx.descendants(G, 'Start')) if 'Start' in G else set()
+         dispatched = 0
+         errors = []
+@@ -1704,6 +1730,16 @@
+             while True:
+                 await context.checkpoint()
+                 active = _possibleChatNodes(G, settled, children)
++                failureRoots = failed | failedEdgeTargets
++                cutByFailure = set(failureRoots).union(*(nx.descendants(G, f) for f in failureRoots))
++                pruned = (startReach - active) - cutByFailure
++                # Initial/ancestor values cannot masquerade as outputs of a
++                # producer whose branch was rejected in this walk. This also
++                # keeps stale values out of child snapshots and final joins.
++                if pruned:
++                    for key in list(chatVars):
++                        if _chatVarProducer(key, G) in pruned:
++                            chatVars.pop(key)
+                 overlay = buildChatNetDependencies(G, chatVars, fxStore, _joinedPlans=joinedPlans)
+                 G.graph['dependency_graph'] = overlay
+                 inFlight = {node for node, _ in running.values()}
+@@ -1715,16 +1751,15 @@
+                     # Pruned means cut off by a rejected edge: a node
+                     # reachable from Start in the full graph, not reachable now, and not
+                     # downstream of a failure. Recall joins read only such branches as empty.
+-                    cutByFailure = set(failed).union(*(nx.descendants(G, f) for f in failed))
+-                    pruned = (startReach - active) - cutByFailure
+                     for node in pending:
+                         blockers = []
+-                        recall = _isRecallNode(G, node)
++                        optional = _optionalRecallVars(G, node, chatVars)
+                         for producer, _, dep in overlay.in_edges(node, data=True):
+                             if 'data' in dep['kinds']:
+                                 # A recall join reads a pruned branch as empty. It still
+                                 # waits for live branches, and a failed producer still blocks.
+-                                if recall and producer in pruned:
++                                if (producer in pruned and dep['variables']
++                                        and dep['variables'] <= optional):
+                                     continue
+                                 if producer not in settled or producer in failed or producer not in active:
+                                     blockers.append(producer)
+@@ -1760,6 +1795,8 @@
+                             # duplicating/pickling the entire parent snapshot
+                             # here adds cost without additional isolation.
+                             localVars = _NodeVariables(chatVars, isolateNested=customFx)
++                            localVars.prunedRecallVars = frozenset(
++                                key for key in optional if _chatVarProducer(key, G) in pruned)
+                         except Exception as exc:
+                             errors.append({node: f'Variable snapshot failed: {exc}', 'type': 'node'})
+                             settled.add(node)
+@@ -1805,6 +1842,10 @@
+                     children[node] = set(childNodes)
+                     if any(error.get('type') == 'node' for error in nodeErrors):
+                         failed.add(node)
++                    for target in G.successors(node):
++                        if any(error.get('type') == 'edge' and f'{node}-{target}' in error
++                               for error in nodeErrors):
++                            failedEdgeTargets.add(target)
+                     if nodeErrors:
+                         errors.extend(nodeErrors)
+                         if not tolerant:

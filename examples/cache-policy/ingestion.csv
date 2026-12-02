@@ -1,0 +1,7 @@
+type,key,source,target,fx,persona,prompt,tokens,cache
+node,Start,,,pass,Translate source faithfully into English.,[raw_source],4000,false
+edge,Start-Draft,Start,Draft,null,,,,
+node,Draft,,,pass,Draft only facts supported by the translated source.,[Start],2000,false
+edge,Draft-Check,Draft,Check,null,,,,
+node,Check,,,pass,Compare the draft to the original source; return a corrected factual summary for pipeline validation.,"Source: [raw_source]
+Draft: [Draft]",2000,false

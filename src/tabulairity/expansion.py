@@ -8,7 +8,7 @@ import math
 import networkx as nx
 import pandas as pd
 
-from .runtime import WalkContext, walk_context
+from .runtime import WalkContext, walk_context, safe_error
 
 
 def chatNetInputKeys(net, fxStore=None, chatNets=None, _visiting=None):
@@ -398,7 +398,7 @@ async def expandIterableAsync(
                 result = dict(result)
                 result["success"] = False
                 if not result.get("errors"):
-                    result["errors"] = [{"expandIterable": str(exc), "type": "node"}]
+                    result["errors"] = [{"expandIterable": safe_error(exc), "type": "node"}]
                 failures[index] = {
                     "index": index,
                     "item": items[index],

@@ -1,0 +1,38 @@
+{
+  "nodes": [
+    {
+      "key": "Start",
+      "fx": "pass",
+      "prompt": "recall: ready",
+      "persona": "",
+      "tokens": 1
+    },
+    {
+      "key": "titles",
+      "fx": "expandIterable",
+      "prompt": "recall: [text]",
+      "persona": "",
+      "tokens": 1,
+      "fx_params": {
+        "chatNet": "book",
+        "concurrency": 1,
+        "on_error": "drop",
+        "output_keys": [
+          "title"
+        ]
+      }
+    }
+  ],
+  "edges": [
+    {
+      "source": "Start",
+      "target": "titles",
+      "fx": "null"
+    }
+  ],
+  "pool": "samples",
+  "title": "Catalog: nested items",
+  "description": "Clean a list of titles, drop empty items, and run the book CDEN once per title. No model needed.",
+  "example_input": "inputs/catalog.json",
+  "example_output_node": "titles"
+}

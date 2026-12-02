@@ -1,0 +1,37 @@
+{
+  "answer_check": {
+    "source": "Answer_Check_Network.csv",
+    "source_sha256": "20b188060f234a5bfc68d69bb8898b70ad6eab710d0f8428a95e4f6f2273e9d2",
+    "pattern": "Evaluate an answer, then explain only a failed check.",
+    "adaptation": "Shortened prompts; preserve input variable names, yes/no output, getYN and the isNo control edge. Model settings come from the current project. This is a model judgment, not a verified factual label.",
+    "network": {
+      "nodes": [
+        {"key":"Start","persona":"Evaluate only the supplied instructions and answer.","prompt":"Does the answer fulfil the prompt? Return only yes or no. Prompt: [preppedPrompt] Answer: [answer]","fx":"getYN","tokens":128},
+        {"key":"Explain error","persona":"Identify observable instruction failures without inventing evidence.","prompt":"Explain the main failure in one sentence. Prompt: [preppedPrompt] Answer: [answer]","fx":"pass","tokens":256}
+      ],
+      "edges": [{"source":"Start","target":"Explain error","fx":"isNo"}]
+    }
+  },
+  "report_synthesis": {
+    "source": "Summarization_Pipeline.csv",
+    "source_sha256": "f2a4f3740cf71b0c5744ef9fabc551807955d0dba92696817d6c39a6f1a6346d",
+    "pattern": "Parallel evidence summaries, draft-to-revision, then final assembly with data dependencies.",
+    "control_paths": ["Start -> response_efforts", "Start -> compounding_factors", "Start -> draft_report -> summary_report -> event_title", "summary_report -> risk_score -> risk_formatted -> status_report"],
+    "data_dependencies": {"summary_report":["draft_report","summary_context"],"event_title":["summary_report"],"risk_score":["compounding_factors","response_efforts","summary_context"],"status_report":["event_title","summary_report","compounding_factors","response_efforts","risk_formatted","reference_list"]},
+    "adaptation": "Preserve fan-out and explicit bracket references when transferring this pattern to another domain. Separate generation, revision, assessment and deterministic formatting. getRiskScore, formatRisk and prepHTML in the source are application-specific functions: do not invent them in another project. Do not transfer the clinical scoring rubric as a generic truth or silently add its model calls. Final assembly must wait for every referenced producer."
+  },
+  "scoped_extraction": {
+    "source": "Global_Flu_Sublocation_Pipeline.csv",
+    "source_sha256": "3edfd6526acc27f6f1aaf91d3f20b45ba45daa0c0ed44383124d8c1ea710dacd",
+    "pattern": "Extract evidence for one scope, validate it, then fan out into independent structured fields.",
+    "control_paths": ["Start -> sublocation_text -> verify_location", "verify_location --isYes--> location_valid", "location_valid -> identify_pathogen / describe_response / species_affected / extract_country / identify_source / score_excerpt / flag_crossover_events"],
+    "contracts": ["The scope extractor reads the source and target location; the validator reads that scoped result.","Branches run only after a yes/no validity decision. Keep evidence separate from hypotheses and quality judgments.","List-producing nodes specify a JSON array/object schema and missing-data behaviour. The source's cleanList and getCountryName are custom functions, not built-ins. insertJson can parse explicitly requested JSON; it does not reproduce geocoding or arbitrary cleaning.","For per-location/per-species use, expose each record's item contract in an outer expandIterable node; do not hide a Python loop or inference fan-out."]
+  },
+  "typed_branches": {
+    "source": "Global_Flu_Animal_Pipeline.csv",
+    "source_sha256": "c7b0544195c3524bfdcdcae20c0b88f022c76ad11b42c14c5c8b3a407a58bc45",
+    "pattern": "Gate on evidence, classify the record type, and run only the relevant field extractors.",
+    "control_paths": ["Start --isYes--> separate_humans", "Start --isYes--> impact_text", "separate_humans --isYes--> animal_host -> animal-specific fields", "separate_humans --isNo--> human_host -> human-specific fields"],
+    "contracts": ["The first decision validates the target's relationship to the supplied event; the second selects mutually exclusive record types.","Keep direct supporting excerpts separate from numeric fields. Distinguish quantities, rates and missing values rather than conflating them.","Transfer the branching/data-flow pattern, not the medical assumptions or domain-specific thresholds. Avoid running both branches or claiming static total model nodes are actual calls; report calls for the executed branch."]
+  }
+}

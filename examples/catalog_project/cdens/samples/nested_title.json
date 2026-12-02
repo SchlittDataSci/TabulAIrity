@@ -1,0 +1,28 @@
+{
+  "pool": "samples",
+  "title": "Two-level example: title helper",
+  "description": "Reads the immediate parent iteration variable titles_item.",
+  "nodes": [
+    {
+      "key": "Start",
+      "prompt": "recall: ready",
+      "fx": "pass",
+      "persona": "",
+      "tokens": 1
+    },
+    {
+      "key": "title",
+      "prompt": "recall: [titles_item]",
+      "fx": "pass",
+      "persona": "",
+      "tokens": 1
+    }
+  ],
+  "edges": [
+    {
+      "source": "Start",
+      "target": "title",
+      "fx": "null"
+    }
+  ]
+}

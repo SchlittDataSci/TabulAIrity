@@ -1,0 +1,35 @@
+{
+  "pool": "samples",
+  "title": "Two-level example: group helper",
+  "description": "Receives groups_item and expands its list of titles with a second child CDEN.",
+  "nodes": [
+    {
+      "key": "Start",
+      "prompt": "recall: ready",
+      "fx": "pass",
+      "persona": "",
+      "tokens": 1
+    },
+    {
+      "key": "titles",
+      "prompt": "recall: [groups_item]",
+      "fx": "expandIterable",
+      "persona": "",
+      "tokens": 1,
+      "fx_params": {
+        "chatNet": "nested_title",
+        "output_keys": [
+          "title"
+        ],
+        "concurrency": 2
+      }
+    }
+  ],
+  "edges": [
+    {
+      "source": "Start",
+      "target": "titles",
+      "fx": "null"
+    }
+  ]
+}

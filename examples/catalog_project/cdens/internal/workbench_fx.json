@@ -1,0 +1,19 @@
+{
+  "nodes": [
+    {
+      "key": "Start",
+      "prompt": "[request]\n[validation_feedback]",
+      "persona": "You develop simple, evidence-grounded data extraction workflows.",
+      "fx": "insertJson",
+      "tokens": 8192,
+      "model": "[assistant_model]"
+    }
+  ],
+  "edges": [],
+  "result_nodes": [
+    "Start"
+  ],
+  "pool": "internal",
+  "title": "Python function drafting",
+  "description": "Draft an importable Python chatFX module using the supplied request and validation feedback."
+}

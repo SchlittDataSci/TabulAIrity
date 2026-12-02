@@ -57,6 +57,10 @@ class WalkContext:
 
     def emit(self, event, **data):
         if self.observer is not None:
+            if private_diagnostics():
+                data = {key: value for key, value in data.items()
+                        if key not in {"prompt", "persona", "messages", "raw", "output", "error", "item", "errors", "response", "cleaned"}}
+                data["content_redacted"] = True
             try:
                 self.observer(
                     {
@@ -115,6 +119,19 @@ class WalkContext:
     async def checkpoint(self):
         if self.control is not None:
             await self.control.checkpoint()
+
+
+# Independent of WalkContext: also scopes direct helpers and copied executor contexts.
+cache_policy = ContextVar("tabulairity_cache_policy", default=None)
+
+
+def private_diagnostics():
+    policy = cache_policy.get()
+    return policy is not None and not policy[1]
+
+
+def safe_error(exc):
+    return type(exc).__name__ if private_diagnostics() else str(exc)
 
 
 walk_context = ContextVar("tabulairity_walk_context", default=None)

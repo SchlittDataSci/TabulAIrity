@@ -1,0 +1,42 @@
+{
+  "pool": "samples",
+  "title": "Article triage: conditional branches",
+  "description": "Route two synthetic articles down yes/no branches and inspect which steps execute. No model needed.",
+  "example_input": "inputs/triage.csv",
+  "example_output_node": "",
+  "nodes": [
+    {
+      "key": "Start",
+      "prompt": "recall: [relevant]",
+      "fx": "getYN",
+      "persona": "",
+      "tokens": 1
+    },
+    {
+      "key": "included",
+      "prompt": "recall: [text]",
+      "fx": "pass",
+      "persona": "",
+      "tokens": 1
+    },
+    {
+      "key": "excluded",
+      "prompt": "recall: Excluded by the synthetic relevance label",
+      "fx": "pass",
+      "persona": "",
+      "tokens": 1
+    }
+  ],
+  "edges": [
+    {
+      "source": "Start",
+      "target": "included",
+      "fx": "isYes"
+    },
+    {
+      "source": "Start",
+      "target": "excluded",
+      "fx": "isNo"
+    }
+  ]
+}

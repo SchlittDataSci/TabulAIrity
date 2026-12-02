@@ -1,0 +1,9 @@
+include README.md CHANGELOG.md AGENTS.md REPO-UPDATE.md SOURCE-PROVENANCE.md VALIDATION.md requirements.txt
+include .gitignore .gitattributes
+recursive-include src/tabulairity *.py *.js *.css *.html *.json *.md *.csv
+recursive-include tests *.py *.json *.mjs *.cjs *.csv *.md
+recursive-include docs *.md *.png
+recursive-include examples *.py *.json *.csv *.ipynb
+recursive-exclude * __pycache__ *.pyc *.pyo *.db *.sqlite *.sqlite3 *.pickle
+prune build
+prune validation

@@ -1,0 +1,38 @@
+{
+  "pool": "samples",
+  "title": "Catalog: two levels of nesting",
+  "description": "Expand groups, then titles within each group, and flatten the output into one row per title. No model needed.",
+  "example_input": "inputs/groups.json",
+  "example_output_node": "groups",
+  "nodes": [
+    {
+      "key": "Start",
+      "prompt": "recall: ready",
+      "fx": "pass",
+      "persona": "",
+      "tokens": 1
+    },
+    {
+      "key": "groups",
+      "prompt": "recall: [text]",
+      "fx": "expandIterable",
+      "persona": "",
+      "tokens": 1,
+      "fx_params": {
+        "chatNet": "nested_group",
+        "flatten": "titles",
+        "output_keys": [
+          "titles"
+        ],
+        "concurrency": 2
+      }
+    }
+  ],
+  "edges": [
+    {
+      "source": "Start",
+      "target": "groups",
+      "fx": "null"
+    }
+  ]
+}

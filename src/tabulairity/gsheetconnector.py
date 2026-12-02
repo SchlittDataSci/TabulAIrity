@@ -5,6 +5,7 @@ import pandas as pd
 from . import core as tb
 
 import re
+from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from time import sleep
@@ -67,7 +68,7 @@ def _translateAlertColumns(df, columns=('title', 'summary'), workers=8):
           f"reasoning={tb.translationExtraParams}")
     if pending:
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = {executor.submit(tb.translateOne, text): text for text in pending}
+            futures = {executor.submit(copy_context().run, tb.translateOne, text): text for text in pending}
             for future in as_completed(futures):
                 pending[futures[future]] = future.result()  # propagate inference failures
 
@@ -77,8 +78,10 @@ def _translateAlertColumns(df, columns=('title', 'summary'), workers=8):
     return df
 
 
-def getGAlerts(alertsDf):
+@tb._cacheControlled
+def getGAlerts(alertsDf, *, respect_robots_txt=True, useCache=None, writeCache=None):
     """Takes a google alerts feed google sheet and returns a full feeds df with translated titles"""
+    tb.st.validateRobotsOption(respect_robots_txt)
     feedDfs = []
     for index, row in alertsDf.iterrows():
         feedURL = row['rss feed']
@@ -90,7 +93,7 @@ def getGAlerts(alertsDf):
     mergedFeeds = mergedFeeds.groupby('url').first().reset_index()
     mergedFeeds = _translateAlertColumns(mergedFeeds, workers=8)
     mergedFeeds = mergedFeeds.merge(alertsDf)
-    mergedFeeds['scraped_text'] = mergedFeeds.url.apply(tb.cachePage)
+    mergedFeeds['scraped_text'] = mergedFeeds.url.apply(lambda url: tb.cachePage(url, respect_robots_txt=respect_robots_txt))
     mergedFeeds['viable_page'] = mergedFeeds.scraped_text.apply(checkViability)
     mergedFeeds['domain'] = mergedFeeds.url.str.split('/').str[2]
     mergedFeeds = mergedFeeds.groupby(['title','domain']).first().reset_index()

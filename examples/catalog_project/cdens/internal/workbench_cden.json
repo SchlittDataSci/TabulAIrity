@@ -1,0 +1,19 @@
+{
+  "nodes": [
+    {
+      "key": "Start",
+      "prompt": "[request]\n[validation_feedback]",
+      "persona": "You develop simple, evidence-grounded data extraction workflows.",
+      "fx": "insertJson",
+      "tokens": 4096,
+      "model": "[assistant_model]"
+    }
+  ],
+  "edges": [],
+  "result_nodes": [
+    "Start"
+  ],
+  "pool": "internal",
+  "title": "CDEN drafting",
+  "description": "Draft a CDEN definition using the project context and validation feedback."
+}

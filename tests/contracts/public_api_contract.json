@@ -1,0 +1,646 @@
+{
+  "core.cachePolicy": {
+    "positional": [],
+    "keyword_only": [
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.initCachePool": {
+    "positional": [
+      "cacheConfigOverride"
+    ],
+    "keyword_only": []
+  },
+  "core.getConnection": {
+    "positional": [],
+    "keyword_only": []
+  },
+  "core.returnConnection": {
+    "positional": [
+      "conn"
+    ],
+    "keyword_only": []
+  },
+  "core.cacheGet": {
+    "positional": [
+      "queryHash"
+    ],
+    "keyword_only": []
+  },
+  "core.cacheSet": {
+    "positional": [
+      "queryHash",
+      "query",
+      "result"
+    ],
+    "keyword_only": []
+  },
+  "core.purgeOldCache": {
+    "positional": [
+      "days",
+      "vacuum"
+    ],
+    "keyword_only": []
+  },
+  "core.cacheStats": {
+    "positional": [],
+    "keyword_only": []
+  },
+  "core.initDbSQLite": {
+    "positional": [],
+    "keyword_only": []
+  },
+  "core.getPromptTimeout": {
+    "positional": [
+      "timeout"
+    ],
+    "keyword_only": []
+  },
+  "core.prepEnvironment": {
+    "positional": [],
+    "keyword_only": []
+  },
+  "core.loadModelRoutes": {
+    "positional": [
+      "csvPath"
+    ],
+    "keyword_only": []
+  },
+  "core.getModelRoute": {
+    "positional": [
+      "name"
+    ],
+    "keyword_only": []
+  },
+  "core.validRun": {
+    "positional": [
+      "var",
+      "prompt"
+    ],
+    "keyword_only": []
+  },
+  "core.isValid": {
+    "positional": [
+      "var"
+    ],
+    "keyword_only": []
+  },
+  "core.showIfValid": {
+    "positional": [
+      "var"
+    ],
+    "keyword_only": []
+  },
+  "core.mapEdgeColor": {
+    "positional": [
+      "fx"
+    ],
+    "keyword_only": []
+  },
+  "core.nestChatNets": {
+    "positional": [
+      "upstream",
+      "downstream",
+      "upstreamNode"
+    ],
+    "keyword_only": [
+      "startKey",
+      "prefix",
+      "edgeFx"
+    ]
+  },
+  "core.buildChatNet": {
+    "positional": [
+      "script",
+      "show"
+    ],
+    "keyword_only": []
+  },
+  "core.insertChatVars": {
+    "positional": [
+      "text",
+      "varStore"
+    ],
+    "keyword_only": []
+  },
+  "core.extractChatVars": {
+    "positional": [
+      "text"
+    ],
+    "keyword_only": []
+  },
+  "core.insertJson": {
+    "positional": [
+      "response",
+      "chatVars"
+    ],
+    "keyword_only": []
+  },
+  "core.mergeJson": {
+    "positional": [
+      "response",
+      "chatVars"
+    ],
+    "keyword_only": []
+  },
+  "core.processNodeStep": {
+    "positional": [
+      "currentNode",
+      "G",
+      "chatVars",
+      "fxStore",
+      "verbosity",
+      "timeout"
+    ],
+    "keyword_only": [
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.parallelFx": {
+    "positional": [
+      "function"
+    ],
+    "keyword_only": []
+  },
+  "core.buildChatNetDependencies": {
+    "positional": [
+      "G",
+      "varStore",
+      "fxStore"
+    ],
+    "keyword_only": [
+      "_joinedPlans"
+    ]
+  },
+  "core.process_one_node": {
+    "positional": [
+      "node",
+      "G",
+      "chatVars",
+      "fxStore",
+      "verbosity",
+      "semaphore",
+      "workerID",
+      "timeout"
+    ],
+    "keyword_only": []
+  },
+  "core.walkChatNetAsync": {
+    "positional": [
+      "G",
+      "fxStore",
+      "varStore",
+      "verbosity",
+      "numWorkers",
+      "tolerant",
+      "timeout"
+    ],
+    "keyword_only": [
+      "chatNets",
+      "observer",
+      "control",
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.walkChatNet": {
+    "positional": [
+      "G",
+      "fxStore",
+      "varStore",
+      "verbosity",
+      "runAsync",
+      "numWorkers",
+      "tolerant",
+      "timeout"
+    ],
+    "keyword_only": [
+      "chatNets",
+      "observer",
+      "control",
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.getHash": {
+    "positional": [
+      "query"
+    ],
+    "keyword_only": []
+  },
+  "core.queryToCache": {
+    "positional": [
+      "cacheKey",
+      "fn",
+      "args",
+      "kwargs",
+      "maxAttempts",
+      "tolerant",
+      "delay"
+    ],
+    "keyword_only": [
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.scrapePage": {
+    "positional": [
+      "url"
+    ],
+    "keyword_only": [
+      "respect_robots_txt",
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.cachePage": {
+    "positional": [
+      "url",
+      "maxLen"
+    ],
+    "keyword_only": [
+      "respect_robots_txt",
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.cacheGeocode": {
+    "positional": [
+      "locText"
+    ],
+    "keyword_only": [
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.getLanguageName": {
+    "positional": [
+      "code"
+    ],
+    "keyword_only": []
+  },
+  "core.translateOne": {
+    "positional": [
+      "text"
+    ],
+    "keyword_only": [
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.getLanguage": {
+    "positional": [
+      "text"
+    ],
+    "keyword_only": []
+  },
+  "core.autoTranslate": {
+    "positional": [
+      "dfIn",
+      "column",
+      "targetLanguage",
+      "model"
+    ],
+    "keyword_only": [
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.testRoutes": {
+    "positional": [
+      "query",
+      "persona",
+      "autoformatPersona",
+      "models"
+    ],
+    "keyword_only": []
+  },
+  "core.getChatContent": {
+    "positional": [
+      "messages",
+      "tokens",
+      "modelName",
+      "temperature",
+      "seed",
+      "timeout",
+      "extra_params"
+    ],
+    "keyword_only": [
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.askChatQuestion": {
+    "positional": [
+      "prompt",
+      "persona",
+      "model",
+      "autoformatPersona",
+      "tokens",
+      "temperature",
+      "seed",
+      "extra_params",
+      "timeout"
+    ],
+    "keyword_only": [
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.getYN": {
+    "positional": [
+      "text"
+    ],
+    "keyword_only": [
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.ynToBool": {
+    "positional": [
+      "evaluation"
+    ],
+    "keyword_only": []
+  },
+  "core.evaluateAnswer": {
+    "positional": [
+      "question",
+      "response"
+    ],
+    "keyword_only": [
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.evaluateAuthor": {
+    "positional": [
+      "response"
+    ],
+    "keyword_only": [
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "core.isUseful": {
+    "positional": [
+      "question",
+      "response"
+    ],
+    "keyword_only": []
+  },
+  "core.getColor": {
+    "positional": [
+      "text"
+    ],
+    "keyword_only": [
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "scrapertools.validateRobotsOption": {
+    "positional": [
+      "value"
+    ],
+    "keyword_only": []
+  },
+  "scrapertools.checkRobots": {
+    "positional": [
+      "url"
+    ],
+    "keyword_only": []
+  },
+  "scrapertools.fetchPage": {
+    "positional": [
+      "url"
+    ],
+    "keyword_only": [
+      "respect_robots_txt"
+    ]
+  },
+  "scrapertools.scrapePageText": {
+    "positional": [
+      "url",
+      "maxLen"
+    ],
+    "keyword_only": [
+      "respect_robots_txt"
+    ]
+  },
+  "expansion.chatNetInputKeys": {
+    "positional": [
+      "net",
+      "fxStore",
+      "chatNets",
+      "_visiting"
+    ],
+    "keyword_only": []
+  },
+  "expansion.cleanIterable": {
+    "positional": [
+      "value"
+    ],
+    "keyword_only": [
+      "dropna",
+      "items_key",
+      "max_items"
+    ]
+  },
+  "expansion.expandIterableAsync": {
+    "positional": [
+      "response",
+      "chatVars"
+    ],
+    "keyword_only": [
+      "chatNet",
+      "source",
+      "dropna",
+      "on_error",
+      "concurrency",
+      "as_dataframe",
+      "output_keys",
+      "required",
+      "flatten",
+      "items_key",
+      "max_items",
+      "fxStore",
+      "chatNets",
+      "timeout",
+      "inherit_parent"
+    ]
+  },
+  "expansion.expandIterable": {
+    "positional": [
+      "response",
+      "chatVars"
+    ],
+    "keyword_only": []
+  },
+  "runtime.private_diagnostics": {
+    "positional": [],
+    "keyword_only": []
+  },
+  "runtime.safe_error": {
+    "positional": [
+      "exc"
+    ],
+    "keyword_only": []
+  },
+  "gsheetconnector.feedToDf": {
+    "positional": [
+      "feedURL"
+    ],
+    "keyword_only": []
+  },
+  "gsheetconnector.checkViability": {
+    "positional": [
+      "pageText"
+    ],
+    "keyword_only": []
+  },
+  "gsheetconnector.getGAlerts": {
+    "positional": [
+      "alertsDf"
+    ],
+    "keyword_only": [
+      "respect_robots_txt",
+      "useCache",
+      "writeCache"
+    ]
+  },
+  "gsheetconnector.gSheetToDf": {
+    "positional": [
+      "spreadsheetName",
+      "worksheetName",
+      "config"
+    ],
+    "keyword_only": []
+  },
+  "gsheetconnector.dfToGSheet": {
+    "positional": [
+      "df",
+      "spreadsheetName",
+      "worksheetName",
+      "config"
+    ],
+    "keyword_only": []
+  },
+  "selfimprovement.getSeedParams": {
+    "positional": [
+      "randomize",
+      "model"
+    ],
+    "keyword_only": []
+  },
+  "selfimprovement.getEvaluatorNet": {
+    "positional": [
+      "supervisor",
+      "script"
+    ],
+    "keyword_only": []
+  },
+  "selfimprovement.rewritePrompt": {
+    "positional": [
+      "prompt",
+      "persona",
+      "model",
+      "rewritePersona",
+      "intentPrompt",
+      "errorSummary",
+      "randomize"
+    ],
+    "keyword_only": []
+  },
+  "selfimprovement.summarizeErrors": {
+    "positional": [
+      "errors",
+      "intent",
+      "model"
+    ],
+    "keyword_only": []
+  },
+  "selfimprovement.evaluateAnswer": {
+    "positional": [
+      "originalPrompt",
+      "persona",
+      "varsIn",
+      "model",
+      "evaluatorNet"
+    ],
+    "keyword_only": []
+  },
+  "selfimprovement.extractIntent": {
+    "positional": [
+      "prompt",
+      "model"
+    ],
+    "keyword_only": []
+  },
+  "selfimprovement.validatePromptIntent": {
+    "positional": [
+      "prompt",
+      "intent",
+      "model"
+    ],
+    "keyword_only": []
+  },
+  "selfimprovement.iteratePrompt": {
+    "positional": [
+      "bestPrompt",
+      "bestPersona",
+      "testDfIn",
+      "model",
+      "depth",
+      "intent",
+      "supervisor"
+    ],
+    "keyword_only": []
+  },
+  "selfimprovement.draftArtifact": {
+    "positional": [
+      "kind",
+      "request",
+      "network"
+    ],
+    "keyword_only": [
+      "model",
+      "node",
+      "validate_network",
+      "examples",
+      "tokens",
+      "extra_params",
+      "workflow",
+      "workflow_vars",
+      "fxStore",
+      "observer"
+    ]
+  },
+  "selfimprovement.validateFxSource": {
+    "positional": [
+      "code"
+    ],
+    "keyword_only": []
+  },
+  "selfimprovement.reviewExtractions": {
+    "positional": [
+      "records",
+      "network"
+    ],
+    "keyword_only": [
+      "model",
+      "max_records",
+      "max_chars",
+      "tokens",
+      "extra_params",
+      "workflow",
+      "workflow_vars",
+      "fxStore",
+      "observer"
+    ]
+  },
+  "selfimprovement.getWorkbenchWorkflows": {
+    "positional": [],
+    "keyword_only": []
+  }
+}

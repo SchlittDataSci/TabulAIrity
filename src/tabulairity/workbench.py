@@ -153,7 +153,9 @@ def graph_from_network(network):
     ]
     if not rows:
         raise ValueError("Add at least a Start node")
-    graph = tb.buildChatNet(pd.DataFrame(rows))
+    frame = pd.DataFrame(rows)
+    frame.attrs['name'] = network.get('name', '')
+    graph = tb.buildChatNet(frame)
     graph.graph["forced_dependencies"] = [
         tuple(pair) for pair in network.get("forced_dependencies", [])
     ]
@@ -796,6 +798,7 @@ def _run_worker(project_root, run_root, operation, args, paused, stopped, gate):
     run_root = Path(run_root).resolve()
     previous_directory = Path.cwd()
     previous_cache = tb.cacheDatabase
+    previous_cache_backend = tb.cacheConfig.get("backend")
     previous_cache_reads = tb.useCache
     snapshot = run_root / "snapshot"
     doc = read_json(snapshot / "project.json")
@@ -920,12 +923,15 @@ def _run_worker(project_root, run_root, operation, args, paused, stopped, gate):
         os.chdir(snapshot)
         # Cache within the project, partitioned by routing configuration. Moving
         # to a new backend must not replay another backend's cached answers.
+        # Select the fallback location before lazy PostgreSQL initialization:
+        # a later SQLite fallback must reuse the project's cache, not create a
+        # different file in each immutable run snapshot.
+        route_identity = [{k: v for k, v in row.items() if k != "key"} for row in doc.get("routes", [])]
+        digest = hashlib.sha256(json.dumps(route_identity, sort_keys=True).encode()).hexdigest()[:20]
+        cache = project_root / "cache" / (digest + ".sqlite3")
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tb.cacheDatabase = str(cache)
         if tb.cacheConfig.get("backend") == "sqlite":
-            route_identity = [{k: v for k, v in row.items() if k != "key"} for row in doc.get("routes", [])]
-            digest = hashlib.sha256(json.dumps(route_identity, sort_keys=True).encode()).hexdigest()[:20]
-            cache = project_root / "cache" / (digest + ".sqlite3")
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            tb.cacheDatabase = str(cache)
             tb.initDbSQLite()
         tb.loadModelRoutes(str(snapshot / "config/model_routes.csv"))
         if not doc.get("routes"):
@@ -1242,6 +1248,7 @@ def _run_worker(project_root, run_root, operation, args, paused, stopped, gate):
     finally:
         tb.useCache = previous_cache_reads
         tb.cacheDatabase = previous_cache
+        tb.cacheConfig["backend"] = previous_cache_backend
         os.chdir(previous_directory)
         if "workflow_token" in locals():
             walk_context.reset(workflow_token)
@@ -1754,7 +1761,7 @@ class Workbench:
             archive.writestr("run.py", CLI_TEMPLATE)
             archive.writestr(
                 "README.txt",
-                "Install TabulAIrity 1.4.0.dev19, then python run.py. Edit project.json, cdens/*.json and fx/*.py. Use --trust-fx for your own Python modules. Credentials belong in environment variables.\n",
+                "Install TabulAIrity 1.4.1.dev11, then python run.py. Edit project.json, cdens/*.json and fx/*.py. Use --trust-fx for your own Python modules. Credentials belong in environment variables.\n",
             )
             for dirname in ("inputs", "cdens", "fx", "atoms", "runs", "history"):
                 for path in (root / dirname).rglob("*"):

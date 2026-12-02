@@ -21,3 +21,12 @@ dist/
 TabulAIrityCache.db
 config/
 .ipynb_checkpoints/
+# Versioned package resources and synthetic fixtures must survive normal git add.
+!src/tabulairity/bundled/*.json
+!src/tabulairity/bundled/inputs/*.json
+!examples/catalog_project/**/*.json
+!examples/catalog_project/project.json
+!tests/contracts/public_api_contract.json
+.pytest_cache/
+!examples/catalog_project/config/
+!examples/catalog_project/config/model_routes.csv

@@ -1,0 +1,211 @@
+{
+  "main": {
+    "nodes": [
+      {
+        "key": "Start",
+        "fx": "pass",
+        "prompt": "recall: ready",
+        "persona": "",
+        "tokens": 1
+      },
+      {
+        "key": "titles",
+        "fx": "expandIterable",
+        "prompt": "recall: [text]",
+        "persona": "",
+        "tokens": 1,
+        "fx_params": {
+          "chatNet": "book",
+          "concurrency": 1,
+          "on_error": "drop",
+          "output_keys": [
+            "title"
+          ]
+        }
+      }
+    ],
+    "edges": [
+      {
+        "source": "Start",
+        "target": "titles",
+        "fx": "null"
+      }
+    ],
+    "pool": "samples",
+    "title": "Catalog: nested items",
+    "description": "Clean a list of titles, drop empty items, and run the book CDEN once per title. No model needed.",
+    "example_input": "inputs/catalog.json",
+    "example_output_node": "titles"
+  },
+  "book": {
+    "nodes": [
+      {
+        "key": "Start",
+        "fx": "pass",
+        "prompt": "recall: ready",
+        "persona": "",
+        "tokens": 1
+      },
+      {
+        "key": "title",
+        "fx": "pass",
+        "prompt": "recall: [titles_item]",
+        "persona": "",
+        "tokens": 1
+      }
+    ],
+    "edges": [
+      {
+        "source": "Start",
+        "target": "title",
+        "fx": "null"
+      }
+    ],
+    "pool": "samples",
+    "title": "Catalog: item helper",
+    "description": "Child CDEN used by the catalog example; receives titles_item from its parent."
+  },
+  "article_triage": {
+    "pool": "samples",
+    "title": "Article triage: conditional branches",
+    "description": "Route two synthetic articles down yes/no branches and inspect which steps execute. No model needed.",
+    "example_input": "inputs/triage.csv",
+    "example_output_node": "",
+    "nodes": [
+      {
+        "key": "Start",
+        "prompt": "recall: [relevant]",
+        "fx": "getYN",
+        "persona": "",
+        "tokens": 1
+      },
+      {
+        "key": "included",
+        "prompt": "recall: [text]",
+        "fx": "pass",
+        "persona": "",
+        "tokens": 1
+      },
+      {
+        "key": "excluded",
+        "prompt": "recall: Excluded by the synthetic relevance label",
+        "fx": "pass",
+        "persona": "",
+        "tokens": 1
+      }
+    ],
+    "edges": [
+      {
+        "source": "Start",
+        "target": "included",
+        "fx": "isYes"
+      },
+      {
+        "source": "Start",
+        "target": "excluded",
+        "fx": "isNo"
+      }
+    ]
+  },
+  "nested_groups": {
+    "pool": "samples",
+    "title": "Catalog: two levels of nesting",
+    "description": "Expand groups, then titles within each group, and flatten the output into one row per title. No model needed.",
+    "example_input": "inputs/groups.json",
+    "example_output_node": "groups",
+    "nodes": [
+      {
+        "key": "Start",
+        "prompt": "recall: ready",
+        "fx": "pass",
+        "persona": "",
+        "tokens": 1
+      },
+      {
+        "key": "groups",
+        "prompt": "recall: [text]",
+        "fx": "expandIterable",
+        "persona": "",
+        "tokens": 1,
+        "fx_params": {
+          "chatNet": "nested_group",
+          "flatten": "titles",
+          "output_keys": [
+            "titles"
+          ],
+          "concurrency": 2
+        }
+      }
+    ],
+    "edges": [
+      {
+        "source": "Start",
+        "target": "groups",
+        "fx": "null"
+      }
+    ]
+  },
+  "nested_group": {
+    "pool": "samples",
+    "title": "Two-level example: group helper",
+    "description": "Receives groups_item and expands its list of titles with a second child CDEN.",
+    "nodes": [
+      {
+        "key": "Start",
+        "prompt": "recall: ready",
+        "fx": "pass",
+        "persona": "",
+        "tokens": 1
+      },
+      {
+        "key": "titles",
+        "prompt": "recall: [groups_item]",
+        "fx": "expandIterable",
+        "persona": "",
+        "tokens": 1,
+        "fx_params": {
+          "chatNet": "nested_title",
+          "output_keys": [
+            "title"
+          ],
+          "concurrency": 2
+        }
+      }
+    ],
+    "edges": [
+      {
+        "source": "Start",
+        "target": "titles",
+        "fx": "null"
+      }
+    ]
+  },
+  "nested_title": {
+    "pool": "samples",
+    "title": "Two-level example: title helper",
+    "description": "Reads the immediate parent iteration variable titles_item.",
+    "nodes": [
+      {
+        "key": "Start",
+        "prompt": "recall: ready",
+        "fx": "pass",
+        "persona": "",
+        "tokens": 1
+      },
+      {
+        "key": "title",
+        "prompt": "recall: [titles_item]",
+        "fx": "pass",
+        "persona": "",
+        "tokens": 1
+      }
+    ],
+    "edges": [
+      {
+        "source": "Start",
+        "target": "title",
+        "fx": "null"
+      }
+    ]
+  }
+}
