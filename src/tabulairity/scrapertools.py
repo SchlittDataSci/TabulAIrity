@@ -517,16 +517,25 @@ def _host_lock(origin):
         return _host_locks.setdefault(origin, RLock())
 
 
-def _request(url, *, publisher=False, stream_body=False):
+def _send_request(url, *, publisher, stream_body):
+    return requests.get(url, headers={'User-Agent': USER_AGENT},
+                        timeout=(5, 10), allow_redirects=False, stream=(not publisher or stream_body))
+
+
+def _request(url, *, publisher=False, stream_body=False, request_handler=None):
     origin = _origin(url)
+    if request_handler is not None:
+        return request_handler(
+            url, publisher=publisher, crawl_delay=_policy_delays.get(origin, 0),
+            send=lambda: _send_request(url, publisher=publisher, stream_body=stream_body),
+        )
     with _host_lock(origin):
         wait = max(0, _not_before.get(origin, 0) - monotonic())
         if wait:
             sleep(wait)
         if publisher:
             sleep(uniform(0.5, 1.5))  # Same ordinary throttling for both policies.
-        response = requests.get(url, headers={'User-Agent': USER_AGENT},
-                                timeout=(5, 10), allow_redirects=False, stream=(not publisher or stream_body))
+        response = _send_request(url, publisher=publisher, stream_body=stream_body)
         _not_before[origin]=monotonic()+_policy_delays.get(origin,0)
         retry = response.headers.get('Retry-After')
         if retry:
@@ -597,7 +606,7 @@ class _RobotsParser(RobotFileParser):
         return max(matches)[1] if matches else True
 
 
-def checkRobots(url, *, before_request=None):
+def checkRobots(url, *, before_request=None, request_handler=None):
     """Check separately cached rules; never fetch the publisher page here.
 
     Missing/other 4xx rules allow access, 401/403 deny conservatively, and
@@ -615,7 +624,7 @@ def checkRobots(url, *, before_request=None):
             try:
                 for hop in range(6):
                     if before_request is not None: before_request(rules_url)
-                    response = _request(rules_url)
+                    response = _request(rules_url, request_handler=request_handler)
                     status = response.status_code
                     if status in {301, 302, 303, 307, 308}:
                         target = response.headers.get('Location')
@@ -667,8 +676,15 @@ def checkRobots(url, *, before_request=None):
 
 
 def fetchPage(url, *, respect_robots_txt=True, maxDownloadBytes=None,
-              before_request=None, after_response=None):
-    """Fetch HTML, checking each publisher redirect before requesting it."""
+              before_request=None, after_response=None, request_handler=None):
+    """Fetch HTML, checking each publisher redirect before requesting it.
+
+    An optional request_handler(url, *, publisher, crawl_delay, send) takes
+    control of each HTTP attempt, including robots and redirects. Call send()
+    for the configured HTTP request and return its response to the caller.
+    The handler owns pacing in this mode and can stop the walk with its own
+    exception. It must close a response if it raises after calling send().
+    """
     validateRobotsOption(respect_robots_txt)
     if maxDownloadBytes is not None and (type(maxDownloadBytes) is not int or maxDownloadBytes<=0):
         raise ValueError('maxDownloadBytes must be a positive integer')
@@ -677,9 +693,15 @@ def fetchPage(url, *, respect_robots_txt=True, maxDownloadBytes=None,
         if before_request is not None:
             before_request(url)
         if respect_robots_txt:
-            policy = checkRobots(url) if before_request is None else checkRobots(url,before_request=before_request)
+            options = {}
+            if before_request is not None:
+                options['before_request'] = before_request
+            if request_handler is not None:
+                options['request_handler'] = request_handler
+            policy = checkRobots(url, **options)
             override = override or bool(getattr(policy, 'generic_robots_override', False))
-        response = _request(url, publisher=True, stream_body=maxDownloadBytes is not None)
+        response = _request(url, publisher=True, stream_body=maxDownloadBytes is not None,
+                            request_handler=request_handler)
         if after_response is not None:
             try: after_response(response)
             except BaseException:
