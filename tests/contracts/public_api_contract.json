@@ -311,11 +311,11 @@
   "core.testRoutes": {
     "positional": [
       "query",
-      "persona",
-      "autoformatPersona",
-      "models"
+      "persona"
     ],
-    "keyword_only": []
+    "keyword_only": [
+      "models"
+    ]
   },
   "core.getChatContent": {
     "positional": [
@@ -336,15 +336,14 @@
     "positional": [
       "prompt",
       "persona",
-      "model",
-      "autoformatPersona",
+      "model"
+    ],
+    "keyword_only": [
       "tokens",
       "temperature",
       "seed",
       "extra_params",
-      "timeout"
-    ],
-    "keyword_only": [
+      "timeout",
       "useCache",
       "writeCache"
     ]
@@ -363,41 +362,6 @@
       "evaluation"
     ],
     "keyword_only": []
-  },
-  "core.evaluateAnswer": {
-    "positional": [
-      "question",
-      "response"
-    ],
-    "keyword_only": [
-      "useCache",
-      "writeCache"
-    ]
-  },
-  "core.evaluateAuthor": {
-    "positional": [
-      "response"
-    ],
-    "keyword_only": [
-      "useCache",
-      "writeCache"
-    ]
-  },
-  "core.isUseful": {
-    "positional": [
-      "question",
-      "response"
-    ],
-    "keyword_only": []
-  },
-  "core.getColor": {
-    "positional": [
-      "text"
-    ],
-    "keyword_only": [
-      "useCache",
-      "writeCache"
-    ]
   },
   "scrapertools.validateRobotsOption": {
     "positional": [

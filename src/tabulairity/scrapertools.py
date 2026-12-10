@@ -1,8 +1,6 @@
 import os
-import requests
 import re
-
-from bs4 import BeautifulSoup
+from contextlib import contextmanager, suppress
 from random import uniform
 from time import sleep, monotonic, time
 from threading import RLock
@@ -10,6 +8,9 @@ from urllib.parse import urlsplit, urljoin, quote
 from urllib.robotparser import RobotFileParser
 from email.utils import parsedate_to_datetime
 from dataclasses import dataclass
+
+import requests
+from bs4 import BeautifulSoup
 
 
 # ---------------------------------------------------------------------------
@@ -138,8 +139,7 @@ class ArticleText(str):
 
     ``published_at`` (ISO 8601 date or date-time) and ``author`` come from the
     page's own metadata (JSON-LD, meta tags, <time>, byline elements) and are
-    None when the page does not state them.
-    """
+    None when the page does not state them."""
     def __new__(cls, text, *, respect_robots_txt=True, published_at=None, author=None,
                 page_type=None, section=None, content_source=None):
         result = super().__new__(cls, text)
@@ -184,22 +184,25 @@ def _clean_author(value):
     return value
 
 
+def _parse_date(value):
+    """A datetime read as ISO 8601, else by dateutil when it is installed, else None."""
+    from datetime import datetime
+    with suppress(ValueError):
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    with suppress(ValueError, OverflowError, ImportError, TypeError):
+        from dateutil import parser as dateparser
+        return dateparser.parse(value, fuzzy=False)
+    return None
+
+
 def _clean_date(value):
     """ISO 8601 date or date-time, or None for anything implausible."""
     from datetime import datetime, timezone
     if not isinstance(value, str) or not value.strip():
         return None
     value = value.strip()
-    parsed = None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        try:
-            from dateutil import parser as dateparser
-            parsed = dateparser.parse(value, fuzzy=False)
-        except (ValueError, OverflowError, ImportError, TypeError):
-            return None
-    if not 1990 <= parsed.year <= datetime.now(timezone.utc).year + 1:
+    parsed = _parse_date(value)
+    if parsed is None or not 1990 <= parsed.year <= datetime.now(timezone.utc).year + 1:
         return None
     has_time = bool(re.search(r"\d{1,2}:\d{2}", value))
     return parsed.isoformat() if has_time else parsed.date().isoformat()
@@ -675,6 +678,16 @@ def checkRobots(url, *, before_request=None, request_handler=None):
     return FetchPolicy(True, override)
 
 
+@contextmanager
+def _closed_on_error(response):
+    """Close ``response`` if the block raises, then let the error continue."""
+    try:
+        yield response
+    except BaseException:
+        response.close()
+        raise
+
+
 def fetchPage(url, *, respect_robots_txt=True, maxDownloadBytes=None,
               before_request=None, after_response=None, request_handler=None):
     """Fetch HTML, checking each publisher redirect before requesting it.
@@ -715,11 +728,8 @@ def fetchPage(url, *, respect_robots_txt=True, maxDownloadBytes=None,
             url = urljoin(url, target)
             _origin(url)
             continue
-        try:
+        with _closed_on_error(response):
             response.raise_for_status()
-        except requests.exceptions.RequestException:
-            response.close()
-            raise
         if maxDownloadBytes is not None:
             try:
                 response._validated_text=_bounded_page_text(response,maxDownloadBytes)

@@ -17,7 +17,7 @@ from tabulairity import core, visualization as viz
 
 
 def test_false_and_absent_self_eval_do_not_invoke_evaluator(model, monkeypatch):
-    monkeypatch.setattr(core, 'isUseful', lambda *args: pytest.fail('Unexpected self evaluation'))
+    assert not hasattr(core, 'isUseful')  # the deprecated evaluator has been removed
     G = graph({'Start': {}, 'A': {'self_eval': False}}, [('Start', 'A')])
     assert run(G)['success']
 
@@ -118,9 +118,7 @@ def test_repeated_graph_builds_deduplicate_viz_and_changed_definition_does_not(m
 
 @pytest.mark.parametrize('runAsync', [False, True])
 def test_self_eval_remains_disabled_for_prebuilt_graphs(model, monkeypatch, runAsync):
-    def forbidden(*args):
-        raise AssertionError('Deprecated evaluator must not run')
-    monkeypatch.setattr(core, 'isUseful', forbidden)
+    assert not hasattr(core, 'isUseful')  # the deprecated evaluator has been removed
     G = graph({'Start': {}, 'Check': {'self_eval': True}, 'Tail': {}},
               [('Start', 'Check'), ('Check', 'Tail')])
     result = core.walkChatNet(G, runAsync=runAsync, verbosity=0)

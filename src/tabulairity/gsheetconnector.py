@@ -1,14 +1,14 @@
-import gspread
-import feedparser
-
-import pandas as pd
-from . import core as tb
+"""Google Alerts feeds and Google Sheets input/output for TabulAIrity."""
 
 import re
-from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 
-from time import sleep
+import feedparser
+import gspread
+import pandas as pd
+
+from . import core as tb
 
 
 #########################################
@@ -18,33 +18,47 @@ from time import sleep
 #########################################
 
 
-getGALink = lambda x: x.replace('https://www.google.com/url?rct=j&sa=t&url=','').split('&ct=ga')[0].split('%')[0]
-stripHTML = lambda x: re.sub(r'<.*?>', '', x)
+_ALERT_REDIRECT_PREFIX = 'https://www.google.com/url?rct=j&sa=t&url='
+_FEED_FIELDS = ('title', 'published', 'updated', 'summary')
+_MARKUP = re.compile(r'<.*?>')
+_UNUSABLE_PAGE_MARKERS = ('Error:', ' 404 ', ' 429 ', 'Javascript must be')
+_MIN_USABLE_PAGE_CHARS = 200
+
+
+def getGALink(x):
+    """Return the publisher URL wrapped inside a Google Alerts redirect link ``x``."""
+    target = x.replace(_ALERT_REDIRECT_PREFIX, '')
+    target, _, _ = target.partition('&ct=ga')
+    target, _, _ = target.partition('%')
+    return target
+
+
+def stripHTML(x):
+    """Remove markup tags from the feed field ``x``."""
+    return _MARKUP.sub('', x)
+
 
 def feedToDf(feedURL):
-    """Takes a google alerts feed url and returns an article df"""
-    keepCols = ['link','title','published','updated','summary']
-    feed = feedparser.parse(feedURL)
-    entries = feed['entries']
-    if entries == []:
-        return pd.DataFrame(keepCols)
-    feedDf = pd.DataFrame(entries)[keepCols]
-    feedDf.loc[:,'url'] = feedDf.link.apply(getGALink)
-    feedDf.summary = feedDf.summary.apply(stripHTML)
-    feedDf.title = feedDf.title.apply(stripHTML)
-    feedDf = feedDf.drop(['link'],axis=1)
-    return feedDf
+    """Read one Google Alerts RSS feed into a DataFrame, one row per entry.
 
-    
+    Columns: title, published, updated, summary and url, with markup removed
+    from title and summary. A feed with no entries gives an empty frame with
+    the same columns.
+    """
+    records = []
+    for entry in feedparser.parse(feedURL).get('entries', []):
+        record = {field: entry.get(field) for field in _FEED_FIELDS}
+        record['title'] = stripHTML(record['title'])
+        record['summary'] = stripHTML(record['summary'])
+        record['url'] = getGALink(entry.get('link'))
+        records.append(record)
+    return pd.DataFrame(records, columns=[*_FEED_FIELDS, 'url'])
+
+
 def checkViability(pageText):
-    """Checks if a scraped page is viable for analysis"""
-    if len(pageText) < 200:
-        return False
-    failStrs = {'Error:',' 404 ',' 429 ', 'Javascript must be'}
-    for failStr in failStrs:
-        if failStr in pageText:
-            return False
-    return True
+    """True when scraped page text is long enough and shows no error markers."""
+    return (len(pageText) >= _MIN_USABLE_PAGE_CHARS
+            and not any(marker in pageText for marker in _UNUSABLE_PAGE_MARKERS))
 
 
 def _translateAlertColumns(df, columns=('title', 'summary'), workers=8):
@@ -78,106 +92,93 @@ def _translateAlertColumns(df, columns=('title', 'summary'), workers=8):
     return df
 
 
+def _firstPerKey(df, keys):
+    """Collapse rows sharing ``keys``, keeping the first non-null value per column."""
+    return df.groupby(keys).first().reset_index()
+
+
 @tb._cacheControlled
 def getGAlerts(alertsDf, *, respect_robots_txt=True, useCache=None, writeCache=None):
-    """Takes a google alerts feed google sheet and returns a full feeds df with translated titles"""
+    """Collect every feed listed in ``alertsDf['rss feed']`` into one article table.
+
+    Articles are de-duplicated by URL, their titles and summaries translated,
+    each page scraped and checked for viability, and repeated headlines from
+    the same domain collapsed.
+    """
     tb.st.validateRobotsOption(respect_robots_txt)
-    feedDfs = []
-    for index, row in alertsDf.iterrows():
-        feedURL = row['rss feed']
-        feedDf = feedToDf(feedURL)
-        feedDf['rss feed'] = feedURL
-        feedDfs.append(feedDf)
+    feeds = [feedToDf(url).assign(**{'rss feed': url}) for url in alertsDf['rss feed']]
+    articles = _firstPerKey(pd.concat(feeds), 'url')
+    articles = _translateAlertColumns(articles, workers=8).merge(alertsDf)
 
-    mergedFeeds = pd.concat(feedDfs)
-    mergedFeeds = mergedFeeds.groupby('url').first().reset_index()
-    mergedFeeds = _translateAlertColumns(mergedFeeds, workers=8)
-    mergedFeeds = mergedFeeds.merge(alertsDf)
-    mergedFeeds['scraped_text'] = mergedFeeds.url.apply(lambda url: tb.cachePage(url, respect_robots_txt=respect_robots_txt))
-    mergedFeeds['viable_page'] = mergedFeeds.scraped_text.apply(checkViability)
-    mergedFeeds['domain'] = mergedFeeds.url.str.split('/').str[2]
-    mergedFeeds = mergedFeeds.groupby(['title','domain']).first().reset_index()
-    mergedFeeds = mergedFeeds.groupby('url').first().reset_index()
+    def scrape(url):
+        return tb.cachePage(url, respect_robots_txt=respect_robots_txt)
 
-    return mergedFeeds
+    articles['scraped_text'] = articles['url'].map(scrape)
+    articles['viable_page'] = articles['scraped_text'].map(checkViability)
+    articles['domain'] = articles['url'].str.split('/', n=3).str.get(2)
+    articles = _firstPerKey(articles, ['title', 'domain'])
+    return _firstPerKey(articles, 'url')
 
 
 #########################################
 #                                       #
-#     FEED DOWNLOADERS                  #
+#     GOOGLE SHEETS                     #
 #                                       #
 #########################################
 
 
-def gSheetToDf(spreadsheetName: str,
-              worksheetName: str,
-              config: dict) -> pd.DataFrame:
-    """
-    Pulls a table from a specified Google Sheet worksheet into a Pandas DataFrame.
+def _openSpreadsheet(spreadsheetName, config):
+    """Authorise with the configured service account and open a spreadsheet by name."""
+    client = gspread.service_account(filename=config['g_service_json_path'])
+    return client.open(spreadsheetName)
 
-    Args:
-        spreadsheetName: The name of the Google Sheet.
-        worksheetName: The name of the specific worksheet (tab) within the sheet.
 
-    Returns:
-        A Pandas DataFrame containing the data from the worksheet.
+def gSheetToDf(spreadsheetName: str, worksheetName: str, config: dict) -> pd.DataFrame:
+    """Read one worksheet of a Google Sheet into a DataFrame.
+
+    The first row supplies the column names. Any failure (missing sheet or
+    tab, authentication, network) is reported and an empty DataFrame returned.
     """
-    print(f"Attempting to read worksheet '{worksheetName}' from spreadsheet '{spreadsheetName}'...")
+    where = f"'{spreadsheetName}' / '{worksheetName}'"
     try:
-        gc = gspread.service_account(filename=config['g_service_json_path'])
-        spreadsheet = gc.open(spreadsheetName)
-        worksheet = spreadsheet.worksheet(worksheetName)
-        data = worksheet.get_all_records()
-        df = pd.DataFrame(data)
-        
-        print("Successfully loaded data into DataFrame.")
-        return df 
+        records = _openSpreadsheet(spreadsheetName, config).worksheet(worksheetName).get_all_records()
     except gspread.exceptions.SpreadsheetNotFound:
-        print(f"Error: Spreadsheet '{spreadsheetName}' not found.")
-        print("Please check the spreadsheetName variable and ensure you have access.")
-        return pd.DataFrame()
+        print(f"[Sheets] Cannot read {where}: spreadsheet not found or not shared "
+              f"with the service account.")
     except gspread.exceptions.WorksheetNotFound:
-        print(f"Error: Worksheet '{worksheetName}' not found in '{spreadsheetName}'.")
-        return pd.DataFrame()
-    except Exception as e:
-        print(f"An unexpected error occurred: {e}")
-        return pd.DataFrame()
+        print(f"[Sheets] Cannot read {where}: no tab with that name.")
+    except Exception as exc:
+        print(f"[Sheets] Cannot read {where}: {type(exc).__name__}: {exc}")
+    else:
+        print(f"[Sheets] Read {len(records)} rows from {where}.")
+        return pd.DataFrame(records)
+    return pd.DataFrame()
 
 
+def _sheetValues(df):
+    """Header row plus data rows, with missing values written as empty cells."""
+    body = df.astype(object).where(df.notna(), '')
+    return [list(map(str, df.columns))] + body.values.tolist()
 
-def dfToGSheet(df: pd.DataFrame,
-               spreadsheetName: str,
-               worksheetName: str,
-               config: dict):
+
+def dfToGSheet(df: pd.DataFrame, spreadsheetName: str, worksheetName: str, config: dict):
+    """Replace the contents of one worksheet with ``df``, creating the tab if needed.
+
+    Failures are reported rather than raised.
     """
-    Pushes a Pandas DataFrame to a new or existing worksheet in a Google Sheet.
-    This will overwrite any existing data in the target worksheet.
-
-    Args:
-        df: The Pandas DataFrame to write.
-        spreadsheetName: The name of the Google Sheet.
-        worksheetName: The name of the worksheet to create/overwrite.
-        config: Dictionary containing path to seri
-    """
-    print(f"Attempting to write DataFrame to worksheet '{worksheetName}' in '{spreadsheetName}'...")
+    where = f"'{spreadsheetName}' / '{worksheetName}'"
+    values = _sheetValues(df)
     try:
-        gc = gspread.service_account(filename=config['g_service_json_path'])
-        spreadsheet = gc.open(spreadsheetName)
+        spreadsheet = _openSpreadsheet(spreadsheetName, config)
         try:
             worksheet = spreadsheet.worksheet(worksheetName)
-            print(f"Worksheet '{worksheetName}' already exists. Clearing it before writing new data.")
             worksheet.clear()
         except gspread.exceptions.WorksheetNotFound:
-            # If it doesn't exist, create it
-            print(f"Worksheet '{worksheetName}' not found. Creating a new one.")
-            worksheet = spreadsheet.add_worksheet(title=worksheetName, rows="1000", cols="50")
-            
-        # Write the DataFrame to the worksheet
-        # gspread.utils.dataframe_to_rows returns an iterator, so we convert it to a list
-        rows_to_insert = [df.columns.values.tolist()] + df.values.tolist()
-        worksheet.update(rows_to_insert, 'A1')
-        
-        print("DataFrame successfully written to the worksheet.")
-
-    except Exception as e:
-        print(f"An error occurred while writing to the sheet: {e}")
+            worksheet = spreadsheet.add_worksheet(title=worksheetName,
+                                                  rows=max(len(values), 1000),
+                                                  cols=max(len(df.columns), 50))
+        worksheet.update(range_name='A1', values=values)
+    except Exception as exc:
+        print(f"[Sheets] Cannot write {where}: {type(exc).__name__}: {exc}")
+    else:
+        print(f"[Sheets] Wrote {len(df)} rows to {where}.")

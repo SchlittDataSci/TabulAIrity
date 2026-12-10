@@ -145,11 +145,11 @@ def test_disabled_self_eval_adds_no_hidden_calls_or_deadlock(monkeypatch):
         messages = request["messages"]
         text = messages[-1]["content"]
         persona = messages[0]["content"] if messages[0]["role"] == "system" else ""
-        if "standardizes yes or no" in persona:
+        if "classify text as yes, no or none" in persona:
             answer = "no" if "does not identify" in text else "yes"
-        elif "debate moderator" in persona:
+        elif "judge whether a response answers" in persona:
             answer = "It directly answers the requested question."
-        elif "does the author" in text:
+        elif "author of this response" in text:
             answer = "The author does not identify as AI."
         else:
             answer = "Evidence extracted."

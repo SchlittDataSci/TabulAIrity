@@ -1,26 +1,35 @@
-import re
+"""Prompt self-improvement: rewrite a prompt and keep the rewrites that score better."""
+
+import random
+import time
+from dataclasses import dataclass
+
 import pandas as pd
-from random import randint
-from datetime import datetime
 
 from . import core as tb
 
 
 verbosity = 1
 
+_REWRITE_ATTEMPTS = 20
+_ENGINEER_PERSONA = "You are an experienced prompt engineer."
+_REVIEWER_PERSONA = "You review why language-model prompts fail."
+_ANALYST_PERSONA = "You analyse instructions written for language models."
+
 
 def getSeedParams(randomize, model):
-    """Returns seed text and string depending on model"""
-    seedSupported = not model.startswith("gemini")
+    """Sampling variation for one request, as ``(seed, noteForPrompt)``.
+
+    Models that accept a seed get a random one. Gemini models do not, so they
+    get a random note to place in the prompt text instead. With ``randomize``
+    off, neither is used.
+    """
     if not randomize:
         return None, ""
-    if seedSupported:
-        seed = randint(0, 9999)
-        seedText = ""
-    else:
-        seed = None
-        seedText = f"(random seed = {randint(0, 9999)})"
-    return seed, seedText
+    draw = random.randrange(10_000)
+    if model.startswith("gemini"):
+        return None, f"(variation {draw})"
+    return draw, ""
 
 
 def getEvaluatorNet(supervisor="gemma4:26b", script=None):
@@ -53,6 +62,43 @@ def getEvaluatorNet(supervisor="gemma4:26b", script=None):
     return tb.buildChatNet(script)
 
 
+def _guidance(*parts):
+    """Join optional background text into one paragraph, skipping empty parts."""
+    return " ".join(part.strip() for part in parts if part and part.strip())
+
+
+def _rewriteRequest(prompt, persona, guidance, note):
+    background = f"\nWhat the prompt is for, and how it has failed so far:\n{guidance}\n" if guidance else ""
+    return f"""You are improving a prompt that is sent to a language model as its user message.
+
+It runs under this system message:
+{persona}
+{background}
+Write a revised prompt that:
+- gets the model to return only the requested data, cleanly and in a consistent structure;
+- states plainly what the answer must contain and what it must leave out, including markdown, explanations and commentary;
+- keeps every placeholder written in square brackets exactly as written, and adds no new ones;
+- keeps the whole purpose of the original prompt.
+
+Reply with the revised prompt text alone, with no preamble, notes or surrounding quotation marks. {note}
+
+Original prompt:
+{prompt}"""
+
+
+def _personaRequest(prompt, persona, guidance, note):
+    background = f"\nBackground: {guidance}\n" if guidance else ""
+    return f"""Below is a prompt and the system message it currently runs under. Suggest the system message that will make a language model follow this prompt most reliably. If the current one already does that, return it unchanged.
+
+Current system message:
+{persona}
+{background}
+Prompt:
+{prompt}
+
+Reply with the system message text alone, with no preamble or commentary. {note}"""
+
+
 def rewritePrompt(
     prompt,
     persona,
@@ -62,175 +108,88 @@ def rewritePrompt(
     errorSummary=None,
     randomize=True,
 ):
-    """ "Takes a given prompt and persona and returns an LLM improved version of each"""
-    maxTries = 20
+    """Ask ``model`` for an improved ``prompt``, and optionally a new ``persona``.
 
-    if intentPrompt is None:
-        intentPrompt = ""
+    A candidate is accepted only if it uses exactly the same bracket variables
+    as the original and an intent check agrees it still serves
+    ``intentPrompt``. Returns ``(prompt, persona)``; raises ValueError when
+    none of 20 candidates is accepted.
+    """
+    required = set(tb.extractChatVars(prompt))
+    intent = (intentPrompt or "").strip()
+    guidance = _guidance(intentPrompt, errorSummary)
+    problem = None
+    for _ in range(_REWRITE_ATTEMPTS):
+        seed, note = getSeedParams(randomize, model)
+        candidate = tb.askChatQuestion(
+            _rewriteRequest(prompt, persona, guidance, note), _ENGINEER_PERSONA, model=model, seed=seed
+        )
+        if set(tb.extractChatVars(candidate)) != required:
+            problem = "retain chatvars"
+        elif not validatePromptIntent(candidate, intent, model):
+            problem = "preserve intent"
+        else:
+            break
     else:
-        intentPrompt = " " + intentPrompt
-    if errorSummary is None:
-        errorSummary = ""
-    else:
-        errorSummary = " " + errorSummary
-
-    seed, seedText = getSeedParams(randomize, model)
-    keptAllVars = False
-    preservedIntent = False
-    originalVars = tb.extractChatVars(prompt)
-    tries = 0
-
-    while not (keptAllVars and preservedIntent) and tries != maxTries:
-        seed, seedText = getSeedParams(randomize, model)
-        questionPrompt = f"""Rewrite the following prompt text to maximize its performance according to the criteria below.{intentPrompt}{errorSummary}
-
-Objectives:
-
-* Expand and optimize the prompt so that it consistently produces clean, structured output containing only the required data.
-* Ensure the rewritten prompt strictly forbids inclusion of any markdown, explanations, commentary, variable placeholders, or descriptive text.
-* Explicitly state in the rewritten prompt what must be included and what must not be included in the model’s output.
-* Preserve and correctly utilize all flag values indicated in square brackets [like_this].
-* Preserve and implement the full intent of the prompt.
-* Do not invent or modify any flag values.
-* Do not add or include meta-instructions, comments, or contextual discussion in the final rewritten text.
-
-The prompt being improved operates under the system prompt:
-
-{persona}
-
-Task:
-Rewrite the following prompt text (provided after this instruction block) so that it performs optimally under the criteria above.
-You absolutely must not provide descriptions or commentary.
-{seedText}
-Prompt to improve:
-
-{prompt}"""
-
-        aiPrompt = tb.askChatQuestion(
-            questionPrompt, "You are a skilled prompt engineer.", model=model, seed=seed
-        )
-        aiVars = tb.extractChatVars(aiPrompt)
-        keptAllVars = aiVars == originalVars
-        preservedIntent = validatePromptIntent(aiPrompt, intentPrompt.strip(), model)
-        tries += 1
-
-    if tries == maxTries and not keptAllVars:
-        raise ValueError(
-            f"Rewritten prompts failed to retain chatvars after {maxTries} attempts."
-        )
-    elif tries == maxTries and not preservedIntent:
-        raise ValueError(
-            f"Rewritten prompts failed to preserve intent after {maxTries} attempts."
-        )
+        raise ValueError(f"Rewritten prompts failed to {problem} after {_REWRITE_ATTEMPTS} attempts.")
 
     if not rewritePersona:
-        return aiPrompt, persona
-
-    personaPrompt = f"""Please consider the following prompt and revise our LLM system text to maximize prompt efficiency if needed.
-The current system text is "{persona}". {intentPrompt}{errorSummary}If you decide to replace it, your replacement should be optimized for use with LLM APIs.
-You must only return the recommended system text for our prompt.
-You absolutely must not provide descriptions or commentary.
-{seedText}
-{prompt}"""
-
-    aiPersona = tb.askChatQuestion(
-        personaPrompt, "You are a skilled prompt engineer.", model=model, seed=seed
+        return candidate, persona
+    seed, note = getSeedParams(randomize, model)
+    newPersona = tb.askChatQuestion(
+        _personaRequest(candidate, persona, guidance, note), _ENGINEER_PERSONA, model=model, seed=seed
     )
-
-    return aiPrompt, aiPersona
+    return candidate, newPersona
 
 
 def summarizeErrors(errors, intent, model):
-    persona = "You are a skilled evaluator."
-    seed, seedText = getSeedParams(True, model)
+    """Condense logged evaluation errors into a short diagnosis and one suggested fix."""
+    seed, note = getSeedParams(True, model)
+    request = f"""Each line below describes one way a prompt's answers were judged wrong.
 
-    errorPrompt = f"""You will be given a bulleted list of previously logged prompt errors.
+{errors}
 
-Your task is to:
-1. Write a 1–2 sentence summary describing the general nature or cause of these errors.  
-   - Your summary must begin with the phrase:
-     "This prompt has had issues with"
-2. Follow the summary with a single sentence suggesting how the prompt could be improved to prevent these issues.
-3. This sentence should not contradict the original intent of the prompt, stated as follows:
-### INTENT STATEMENT:
+In two or three sentences, say what these failures have in common, then give one concrete change to the prompt that would prevent them. The change must stay consistent with the prompt's purpose:
 {intent}
 
-Example:
-If the errors involve missing context or ambiguous instructions, your output might be:
-"This prompt has had issues with unclear context and ambiguous task phrasing.  
-It could be improved by explicitly defining the input format and desired output behavior."
-
-Now produce your summary and improvement suggestion based on the provided error list.
-{seedText}
-### ERROR LIST - BULLETED:
-{errors}"""
-    errorSummary = tb.askChatQuestion(
-        errorPrompt, "You are a skilled evaluator.", model=model, seed=seed
-    )
-    while "\n\n" in errorSummary:
-        errorSummary = errorSummary.replace("\n\n", "\n")
-    errorSummary = errorSummary.replace(".\n", ". ")
-    return errorSummary
+Write plain sentences with no headings, lists or quotation marks. {note}"""
+    summary = tb.askChatQuestion(request, _REVIEWER_PERSONA, model=model, seed=seed)
+    return " ".join(summary.split())
 
 
 def evaluateAnswer(originalPrompt, persona, varsIn, model, evaluatorNet):
-    """Evaluates the y/n correctness of an answer, returning an explanation of the error if found"""
+    """Answer one test row with the prompt and have ``evaluatorNet`` judge the answer.
 
-    duration = 0.0
+    Returns ``(correct, explanation, seconds)``. The explanation is the
+    evaluator's "Explain error" output when the answer is judged wrong. Any
+    exception counts as a wrong answer with no explanation.
+    """
+    began = time.perf_counter()
+    elapsed = 0.0
     try:
-        tStart = datetime.now()
-        preppedPrompt = tb.insertChatVars(originalPrompt, varsIn)
-        answer = tb.askChatQuestion(preppedPrompt, persona, model, tokens=4000)
-        tFinish = datetime.now()
-        duration = (tFinish - tStart).total_seconds()
-
-        answerVars = {"preppedPrompt": preppedPrompt, "answer": answer}
-        varsOut = dict(varsIn) | answerVars
-        evaluation = tb.walkChatNet(evaluatorNet, varStore=varsOut, verbosity=verbosity)
-        if tb.ynToBool(evaluation["Start"]):
-            answeredCorrectly = True
-            explanation = None
-        else:
-            answeredCorrectly = False
-            explanation = evaluation["Explain error"]
-    except Exception as e:
-        print("Error:", e)
-        answeredCorrectly = False
-        explanation = None
-
-    return answeredCorrectly, explanation, duration
+        filled = tb.insertChatVars(originalPrompt, varsIn)
+        answer = tb.askChatQuestion(filled, persona, model=model, tokens=4000)
+        elapsed = time.perf_counter() - began
+        verdict = tb.walkChatNet(
+            evaluatorNet,
+            varStore={**dict(varsIn), "preppedPrompt": filled, "answer": answer},
+            verbosity=verbosity,
+        )
+        if tb.ynToBool(verdict["Start"]):
+            return True, None, elapsed
+        return False, verdict["Explain error"], elapsed
+    except Exception as exc:
+        print(f"[Prompt iteration] Evaluation failed: {type(exc).__name__}: {exc}")
+        return False, None, elapsed
 
 
 def extractIntent(prompt, model):
-    """Summarizes the intent of a prompt"""
-    evaluationPersona = "You are an expert evaluator."
-    intentPrompt = f"""You are an expert at analyzing instructions and identifying their underlying purpose.  
-You will be given a **Prompt**, and your task is to write **two or three sentences** that clearly describe its intent, define the underlying context for its use, and the domain-specific considerations needed to adhere to each.
+    """Describe, in two or three sentences, what ``prompt`` is meant to achieve."""
+    request = f"""Read the prompt below and explain its purpose in two or three sentences: the result it asks for, the setting it will be used in, and any subject-matter requirements a good answer must respect. Describe the goal, not just the output format. Begin with "This prompt is meant to" and add nothing else.
 
----
-
-## Instructions
-
-1. Read the provided **Prompt** carefully.  
-2. Determine what the user is ultimately asking the model to do and what needs must be met for its given context.  
-3. Write the first sentence beginning with:  
-"The intent of this prompt is to ..."
-4. Do **not** include any other commentary, formatting, or analysis — only a description of the intent of the prompt.
-5. Think deeply on this one to understand the purpose of the prompt, do not simply return data formatting requirements.
-
----
-
-## Input Format
-"Prompt: {prompt}"
-
----
-
-## Output Format
-"The intent of this prompt is to [describe the task]."""
-    intent = tb.askChatQuestion(
-        intentPrompt, evaluationPersona, model, autoformatPersona=False
-    )
-    return intent
+Prompt:
+{prompt}"""
+    return tb.askChatQuestion(request, _ANALYST_PERSONA, model=model)
 
 
 def validatePromptIntent(prompt, intent, model="gemma4:26b"):
@@ -257,11 +216,11 @@ Your task is to determine whether the prompt statement **faithfully follows, ref
 - Respond **only** with `"no"` if the prompt does not align, includes contradictions, or misses essential parts of the intent.
 - Provide **no explanations, no reasoning, and no additional text** of any kind.
 
-**Inputs:**  
-Intent: [intent]  
+**Inputs:**
+Intent: [intent]
 Prompt: [prompt]
 
-**Output:**  
+**Output:**
 "yes" or "no"\n"""
     evaluatorPrompt = tb.insertChatVars(
         evaluatorPrompt, {"intent": intent, "prompt": prompt}
@@ -274,130 +233,89 @@ Prompt: [prompt]
     return result
 
 
+@dataclass
+class _Trial:
+    """How one prompt and persona performed across the test rows."""
+
+    score: float
+    seconds: float
+    errors: list
+
+
+def _runTrial(prompt, persona, testDf, model, evaluatorNet):
+    outcomes = [evaluateAnswer(prompt, persona, row, model, evaluatorNet) for _, row in testDf.iterrows()]
+    count = len(outcomes)
+    return _Trial(
+        score=sum(correct for correct, _, _ in outcomes) / count,
+        seconds=sum(seconds for _, _, seconds in outcomes) / count,
+        errors=[explanation for _, explanation, _ in outcomes if explanation is not None],
+    )
+
+
+def _bulleted(errors):
+    """One bullet per distinct error, in the order first seen."""
+    return "\n".join(f"* {error}" for error in dict.fromkeys(errors))
+
+
 def iteratePrompt(
     bestPrompt, bestPersona, testDfIn, model, depth=20, intent=None, supervisor=None
 ):
-    """Processes a tabulairity extraction for a single prompt and iteratively improves it"""
-    if supervisor is None:
-        supervisor = model
+    """Improve a prompt against labelled test rows by repeated rewriting.
 
+    Each round asks ``supervisor`` (default ``model``) for a rewrite guided by
+    the prompt's intent and its current failures, scores the rewrite on every
+    row of ``testDfIn`` using ``model``, and keeps it only if it scores higher.
+    Stops after ``depth`` rounds or once every row passes. Returns a DataFrame
+    with one row per round: the best prompt, intent, persona, score and mean
+    answer time so far, and the round number (0 is the starting prompt).
+    """
     if len(testDfIn) == 0:
         raise ValueError("Prompt iteration requires at least one evaluation row")
+    supervisor = supervisor or model
     evaluatorNet = getEvaluatorNet(supervisor)
-
     if intent is None:
         intent = extractIntent(bestPrompt, supervisor)
         print("Inferred intent:", intent)
 
     testDf = testDfIn.copy(deep=True)
-    varsInData = set(testDf.columns)
-    varsInPrompt = set(tb.extractChatVars(bestPrompt))
-    missingVars = varsInPrompt.difference(varsInData)
-    # print("DEBOOO1",varsInPrompt)
-    # print("DEBOOO2",varsInData)
-    if len(missingVars) != 0:
-        print(
-            f"Warning: some expected prompt vars were not found in the passed DataFrame, is this intentional?\n\t{missingVars}"
+    unmatched = set(tb.extractChatVars(bestPrompt)) - set(testDf.columns)
+    if unmatched:
+        print(f"Warning: the prompt uses variables with no matching test column: {sorted(unmatched)}")
+
+    best = _runTrial(bestPrompt, bestPersona, testDf, model, evaluatorNet)
+    startingScore = best.score
+    history = []
+
+    def record(roundNumber):
+        history.append({"prompt": bestPrompt, "intent": intent, "persona": bestPersona,
+                        "score": best.score, "time": best.seconds, "iteration": roundNumber})
+
+    record(0)
+    feedback = _bulleted(best.errors) or "No errors were logged."
+    for roundNumber in range(1, depth + 1):
+        if best.score == 1:
+            break
+        print(f"\nModel: {model}\nRound: {roundNumber}\nBest prompt: {bestPrompt}\n")
+        candidatePrompt, candidatePersona = rewritePrompt(
+            bestPrompt, bestPersona, supervisor, intentPrompt=intent, errorSummary=feedback
         )
+        trial = _runTrial(candidatePrompt, candidatePersona, testDf, model, evaluatorNet)
+        print(f"Model: {model}   best score: {best.score:.2f}   candidate score: {trial.score:.2f}")
+        if trial.score > best.score:
+            best, bestPrompt, bestPersona = trial, candidatePrompt, candidatePersona
+        record(roundNumber)
+        if best.score < 1 and roundNumber < depth:
+            diagnosis = (summarizeErrors(_bulleted(best.errors), intent, supervisor)
+                         if best.errors else "No explanations were logged.")
+            feedback = f"The current prompt answers {best.score:.0%} of test rows correctly. {diagnosis}"
+            print(feedback)
 
-    # Evaluate initial prompt
-    bestErrors = []
-    bestScores = []
-    bestTimes = []
-    for _, row in testDf.iterrows():
-        result, error, duration = evaluateAnswer(
-            bestPrompt, bestPersona, row, model, evaluatorNet
-        )
-        bestScores.append(result)
-        bestTimes.append(duration)
-        if error is not None:
-            bestErrors.append(error)
-
-    bestScore = float(sum(bestScores) / len(bestScores))
-    bestTime = float(sum(bestTimes) / len(bestTimes))
-    initialScore = bestScore
-    history = [
-        {
-            "prompt": bestPrompt,
-            "intent": intent,
-            "persona": bestPersona,
-            "score": bestScore,
-            "time": bestTime,
-            "iteration": 0,
-        }
-    ]
-
-    if bestScore == 1:
-        print(
-            "All responses flagged as correct, returning finalized prompt and persona."
-        )
-        return pd.DataFrame(history)
-
-    if bestErrors == []:
-        errorReport = "No errors were logged."
+    if best.score == 1:
+        print("Every test row passed; returning the finished prompt and persona.")
     else:
-        errorReport = "\n".join([f"* {e}" for e in set(bestErrors)])
-
-    # Begin iterative improvements
-    for i in range(depth):
-        print(f"\nModel: {model}\nIteration: {i}\nbest prompt: {bestPrompt}\n")
-        newPrompt, newPersona = rewritePrompt(
-            bestPrompt,
-            bestPersona,
-            supervisor,
-            intentPrompt=intent,
-            errorSummary=errorReport,
-        )
-
-        newErrors = []
-        newScores = []
-        newTimes = []
-        for _, row in testDf.iterrows():
-            result, error, duration = evaluateAnswer(
-                newPrompt, newPersona, row, model, evaluatorNet
-            )
-            newScores.append(result)
-            newTimes.append(duration)
-            if error is not None:
-                newErrors.append(error)
-
-        newScore = float(sum(newScores) / len(newScores))
-        newTime = float(sum(newTimes) / len(newTimes))
-        print(f"Model: {model}     Best score: {bestScore}    New score: {newScore}")
-
-        if newScore > bestScore:
-            bestScore = newScore
-            bestPrompt = newPrompt
-            bestPersona = newPersona
-            bestErrors = newErrors
-            bestTime = newTime
-
-        history.append(
-            {
-                "prompt": bestPrompt,
-                "intent": intent,
-                "persona": bestPersona,
-                "score": bestScore,
-                "time": bestTime,
-                "iteration": i,
-            }
-        )
-
-        if bestScore == 1:
-            print(
-                "All responses flagged as correct, returning finalized prompt and persona."
-            )
-            return pd.DataFrame(history)
-
-        errorList = "\n".join([f"* {iError}" for iError in set(bestErrors)])
-        errorReport = summarizeErrors(errorList, intent, supervisor)
-        errorReport = f"The current prompt yields {round(bestScore, 2) * 100}% accuracy. {errorReport}"
-        print(errorReport)
-
-    print(
-        f"Iterations complete, initial score: {initialScore}   final score: {bestScore}"
-    )
+        print(f"Rounds complete. Starting score: {startingScore:.2f}   final score: {best.score:.2f}")
     return pd.DataFrame(history)
+
 
 
 # Local workbench helpers. Every inference call goes through TabulAIrity.

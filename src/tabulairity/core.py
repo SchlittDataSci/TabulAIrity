@@ -1,31 +1,35 @@
+"""TabulAIrity core: chat networks (CDENs), model routing, caching and helpers."""
+
+# Standard library
+import argparse
+import ast
+import asyncio
+import hashlib
+import json
+import os
+import pickle
+import re
+import sqlite3
+import sys
+import traceback
+from collections.abc import Mapping
+from copy import deepcopy
+from datetime import datetime
+from time import sleep
+
+# Third party
 import networkx as nx
-import pandas as pd
 import numpy as np
+import pandas as pd
+import pycountry
+import requests
+from bs4 import BeautifulSoup
+from geopy.geocoders import Nominatim
+from langdetect import detect
+from litellm import completion
 
 from . import scrapertools as st
 
-from datetime import datetime
-from copy import deepcopy
-from time import sleep
-from bs4 import BeautifulSoup
-from litellm import completion
-from langdetect import detect
-from random import uniform, randint
-
-import os
-import re
-import json
-import requests
-from geopy.geocoders import Nominatim
-import pickle
-import hashlib
-import pycountry
-import sqlite3
-import asyncio
-import traceback
-import sys
-import argparse
-import ast
 import math
 import threading
 from uuid import uuid4
@@ -485,10 +489,10 @@ def initDbSQLite():
 #########################################
 
 modelName = "gemma4:26b"
-maxTranslateTokens = 8000
+maxTranslateTokens = 8_000  # output budget for one translateOne() request
 promptDelay = 0.0
 promptTimeout = 1200
-targetLanguage = 'en'
+targetLanguage = 'en'  # ISO 639-1 code that translateOne() and autoTranslate() aim for
 translationModel = "gemma4:26b"
 getYNModel = "gemma4:26b"
 translationExtraParams = {"reasoning_effort": "none"}
@@ -549,21 +553,21 @@ def prepEnvironment():
     JSON dict/list values (ROUTE_KEYS etc.) are stored as-is and parsed
     at point of use via json.loads().
     """
-    credentialsRef = os.environ.get('TABULAIRITY_ENV_ARGS_PATH', 'config/environment_args.txt')
-    if os.path.exists(credentialsRef):
-        with open(credentialsRef) as f:
-            parsed = _parseEnvLines(f.readlines())
-        for arg, value in parsed.items():
-            os.environ[arg] = value
-    else:
-        print("[Config] Environment args not found. Using defaults.")
+    def _readSettingsFile(path):
+        """Key/value settings parsed from ``path``, or None when there is no such file."""
+        try:
+            with open(path) as handle:
+                return _parseEnvLines(handle.readlines())
+        except FileNotFoundError:
+            return None
 
-    configRef = os.environ.get('TABULAIRITY_CONFIG_PATH', 'config/config.txt')
-    if os.path.exists(configRef):
-        with open(configRef) as f:
-            parsed = _parseEnvLines(f.readlines())
-        for arg, value in parsed.items():
-            config[arg] = value
+    envArgs = _readSettingsFile(os.environ.get('TABULAIRITY_ENV_ARGS_PATH', 'config/environment_args.txt'))
+    if envArgs is None:
+        print("[Config] Environment args not found. Using defaults.")
+    else:
+        os.environ.update(envArgs)
+
+    config.update(_readSettingsFile(os.environ.get('TABULAIRITY_CONFIG_PATH', 'config/config.txt')) or {})
 
     service_path = os.environ.get('TABULAIRITY_SERVICE_ACCOUNT_PATH')
     if service_path:
@@ -670,7 +674,7 @@ def loadModelRoutes(csvPath=os.environ.get('TABULAIRITY_MODEL_ROUTES_PATH', 'con
 loadModelRoutes()
 
 
-def getModelRoute(name):
+def getModelRoute(name: str):
     """Resolve local aliases first, retaining LRU across their duplicate deployments."""
     global _routeSequence
     with _routeLock:
@@ -721,18 +725,27 @@ def getModelRoute(name):
 #########################################
 
 
-def validRun(var, prompt):
-    return isValid(var) or str(prompt).startswith('recall:')
-
-
 def isValid(var):
-    return not (var is None or (isinstance(var, str) and not var) or
-                (isinstance(var, (float, np.floating)) and np.isnan(var)))
+    """False for None, an empty string or NaN; True for anything else."""
+    if var is None:
+        return False
+    if isinstance(var, str):
+        return var != ''
+    if isinstance(var, (float, np.floating)):
+        return not math.isnan(var)
+    return True
+
+
+def validRun(var, prompt):
+    """A node runs when its persona is usable or its prompt is a recall."""
+    return str(prompt).startswith('recall:') or isValid(var)
 
 
 def showIfValid(var):
-    if isValid(var):
-        print(var)
+    """Print ``var`` unless isValid() rejects it."""
+    if not isValid(var):
+        return
+    print(var)
 
 
 # Node names reserved for walkChatNet() debugging output. Nodes may not use these
@@ -931,6 +944,31 @@ def nestChatNets(upstream, downstream, upstreamNode, *, startKey=None, prefix=No
     return result
 
 
+def _drawChatNet(G, path='lastplot.png'):
+    """Save a quick picture of a chat graph, edges coloured by their chatFX."""
+    import matplotlib.pyplot as plt
+    layout = nx.spring_layout(G, pos=nx.kamada_kawai_layout(G), iterations=10)
+    _, ax = plt.subplots(figsize=(10, 10))
+    nx.draw_networkx_edges(G, pos=layout, edge_color=[mapEdgeColor(edge[2]) for edge in G.edges],
+                           connectionstyle="arc3,rad=0.1", alpha=.6)
+    nx.draw_networkx_nodes(G, pos=layout, alpha=.6)
+    nx.draw_networkx_labels(G, pos=layout)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    plt.savefig(path)
+
+
+def _announceGraphLoad(G, chatnet):
+    """Register a freshly built graph with the visualiser (assigns viz_id); never raises."""
+    if _viz_enabled:
+        try:
+            from .visualization import viz_notify_graph_load
+            viz_notify_graph_load(G, chatnet=chatnet)
+        except Exception:
+            pass
+    return G
+
+
 def buildChatNet(script, show=False):
     # Normalize a private copy. Callers often retain/reuse the Sheet-backed
     # DataFrame, so graph construction must not mutate it in place.
@@ -942,14 +980,11 @@ def buildChatNet(script, show=False):
     script['cache'] = pd.Series([
         _cacheBool(row.get('cache'), f"Graph {graph_name!r}, node {row.get('key')!r}, row {index}: cache", blank=True)
         for index, row in script.iterrows()], index=script.index, dtype=object)
-    script['fx'] = script['fx'].fillna('null')
-    script['prompt'] = script['prompt'].fillna('')
+    for column, blank in (('fx', 'null'), ('prompt', '')):
+        script[column] = script[column].fillna(blank)
     if 'self_eval' not in script.columns:
         script['self_eval'] = False
-    script['self_eval'] = script['self_eval'].fillna(False)
-
-    if 'model' not in script.columns:
-        script.loc[:, 'model'] = modelName
+    script['self_eval'] = script['self_eval'].where(script['self_eval'].notna(), False)
 
     def parseParams(val):
         if isinstance(val, dict):
@@ -986,7 +1021,7 @@ def buildChatNet(script, show=False):
                 and 'temperature' in row['extra_params']:
             raise ValueError(f"Node {row.get('key')!r}: set temperature in the temperature column "
                              'or in extra_params, not both')
-    for column, default in [('persona', ''), ('tokens', 2000)]:
+    for column, default in [('persona', ''), ('tokens', 2000), ('model', modelName)]:
         if column not in script:
             script[column] = default
     # self_eval is deprecated and ignored. The column is still read so older CDENs load, and
@@ -1006,8 +1041,7 @@ def buildChatNet(script, show=False):
     chatEdges = script[script.type == 'edge']
     chatNodes = script[script.type == 'node']
     _validateReservedNodeNames(chatNodes)
-    G = nx.MultiDiGraph()
-    G.graph['name'] = '' if graph_name == '<unnamed>' else graph_name
+    G = nx.MultiDiGraph(name='' if graph_name == '<unnamed>' else graph_name)
 
     def cacheParents(value):
         if value is None or (isinstance(value, float) and pd.isna(value)):
@@ -1016,12 +1050,12 @@ def buildChatNet(script, show=False):
             raise ValueError('Serialized cache parents must be a list of node names')
         return tuple(value)
 
-    nodesParsed = [(row['key'],
+    nodeRecords = [(row['key'],
                     {'prompt': row['prompt'],
                      'fx': row['fx'],
                      'persona': row['persona'],
                      'tokens': row['tokens'],
-                     'self_eval': row['self_eval'],
+                     'self_eval': False,  # deprecated and ignored; key kept for older readers
                      'model': row['model'],
                      'extra_params': row['extra_params'],
                      'temperature': row['temperature'],
@@ -1029,7 +1063,7 @@ def buildChatNet(script, show=False):
                      'cache': row['cache'],
                      '_cache_parents': cacheParents(row.get('_cache_parents'))}) for index, row in chatNodes.T.items()]
 
-    G.add_nodes_from(nodesParsed)
+    G.add_nodes_from(nodeRecords)
 
     for _, row in chatEdges.iterrows():
         source, target = row.get('source'), row.get('target')
@@ -1049,44 +1083,11 @@ def buildChatNet(script, show=False):
         print(f"[Warning] Chat graph has disconnected components.")
 
     if show:
-        from matplotlib import pyplot as plt
-        pos = nx.kamada_kawai_layout(G)
-        pos = nx.spring_layout(G,
-                               pos=pos,
-                               iterations=10)
-        colors = [mapEdgeColor(i[2]) for i in G.edges]
-
-        fig,ax = plt.subplots(figsize=(10,10))
-        nx.draw_networkx_edges(G,
-                               pos = pos,
-                               edge_color = colors,
-                               connectionstyle="arc3,rad=0.1",
-                               alpha = .6)
-        
-        nx.draw_networkx_nodes(G,
-                               pos = pos,
-                               alpha = .6)
-        
-        nx.draw_networkx_labels(G,
-                               pos = pos)
-        
-        ax.spines['top'].set_visible(False)
-        ax.spines['right'].set_visible(False)
-        ax.spines['bottom'].set_visible(False)
-        ax.spines['left'].set_visible(False)
-        plt.savefig('lastplot.png')
-
-    # ---- viz hook: announce graph load (assigns viz_id) ----
-    if _viz_enabled:
-        try:
-            from .visualization import viz_notify_graph_load
-            viz_notify_graph_load(G, chatnet=viz_script)
-        except Exception:
-            pass
-    return G
+        _drawChatNet(G)
+    return _announceGraphLoad(G, viz_script)
 
 
-def insertChatVars(text, varStore):
+def insertChatVars(text, varStore: Mapping):
     """Substitute [key] placeholders from varStore into text.
 
     Non-string input (NaN from an empty sheet cell, None) is returned
@@ -1157,13 +1158,19 @@ def _resolveChatTemplate(text, varStore):
     return resolve(text), refs, unresolved
 
 
+# A bracketed name, which may itself hold bracketed text one level deep.
+_CHAT_VAR = re.compile(r"\[((?:[^\[\]]*\[[^\[\]]*\])*[^\[\]]*)\]")
+
+
 def extractChatVars(text):
+    """Names of the [placeholders] in ``text``, each once, in no particular order.
+
+    Bracketed text that is empty or holds a comma or a line break is not a placeholder.
+    """
     if not isinstance(text, str):
         return []
-    matches = set(re.findall(r"\[([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\]", text))
-    matches = [match for match in matches if "\n" not in match and "," not in match]
-    matches = [match for match in matches if match != '']
-    return matches
+    return list({name for name in _CHAT_VAR.findall(text)
+                 if name and ',' not in name and '\n' not in name})
 
 
 def _stripChatReasoning(text):
@@ -1284,11 +1291,12 @@ def mergeJson(response, chatVars):
     return parsed
 
 
-baseFx = {'isYes': lambda x, y: ynToBool(x),
-          'isNo': lambda x, y: not ynToBool(x),
-          'getYN': lambda x, y: getYN(x),
-          'null': lambda x, y: True,
-          'pass': lambda x, y: x,
+# Built-in chatFX. Each is called as fn(response, chatVars, **fx_params).
+baseFx = {'isYes': lambda response, chatVars: ynToBool(response),
+          'isNo': lambda response, chatVars: not ynToBool(response),
+          'getYN': lambda response, chatVars: getYN(response),
+          'null': lambda response, chatVars: True,
+          'pass': lambda response, chatVars: response,
           'mergeJson': mergeJson,
           'insertJson': insertJson,
           'expandIterable': expandIterable}
@@ -1320,6 +1328,15 @@ async def _limitedInference(context, function, *args, budget=None, **kwargs):
             walk_context.reset(token)
 
 
+@contextmanager
+def _collectFailure(errors, name, kind):
+    """Record an exception raised in the block as an error entry instead of raising it."""
+    try:
+        yield
+    except Exception as exc:
+        errors.append({name: safe_error(exc), 'type': kind})
+
+
 async def _executeNode(currentNode, G, chatVars, fxStore, verbosity, semaphore, timeout=None):
     context = walk_context.get() or WalkContext(semaphore, {}, fxStore)
     data = G.nodes[currentNode]
@@ -1346,16 +1363,16 @@ async def _executeNode(currentNode, G, chatVars, fxStore, verbosity, semaphore, 
             _viz_dispatch('viz_notify_node_start', cid, currentNode,
                           prompt=str(prompt), persona=str(persona), fullPrompt=str(prompt),
                           trace=list(context.path), run_id=context.execution_id)
-        if validRun(persona, prompt):
-            if str(prompt).startswith('recall:'):
-                response = prompt[7:].strip()
-            else:
-                # Only inference holds a slot. Expansion awaits children after
-                # releasing it, so recursive walks cannot starve their children.
-                response = await _limitedInference(context, askChatQuestion,
-                    prompt, persona, model=context.model, tokens=data.get('tokens', 2000),
-                    extra_params=data.get('extra_params'), temperature=data.get('temperature'),
-                    timeout=timeout, budget=max(1500, getPromptTimeout(timeout) + 300))
+        recalled = str(prompt).startswith('recall:')
+        if recalled or isValid(persona):
+            # A recall node replays its own text. Only inference holds a slot:
+            # expansion awaits children after releasing it, so recursive walks
+            # cannot starve their children.
+            response = prompt[len('recall:'):].strip() if recalled else await _limitedInference(
+                context, askChatQuestion,
+                prompt, persona, model=context.model, tokens=data.get('tokens', 2000),
+                extra_params=data.get('extra_params'), temperature=data.get('temperature'),
+                timeout=timeout, budget=max(1500, getPromptTimeout(timeout) + 300))
             chatVars[currentNode + '_prompt'] = prompt
             chatVars[currentNode + '_raw'] = response
         await context.checkpoint()
@@ -1364,7 +1381,7 @@ async def _executeNode(currentNode, G, chatVars, fxStore, verbosity, semaphore, 
         chatVars[currentNode] = cleaned
         for source, target, edge in G.out_edges(currentNode, data=True):
             edgeName = f'{source}-{target}'
-            try:
+            with _collectFailure(errors, edgeName, 'edge'):
                 opened = await _callChatFx(edge.get('fx', 'null'), response, chatVars,
                                            edge.get('fx_params'), context)
                 chatVars[edgeName] = opened
@@ -1376,8 +1393,6 @@ async def _executeNode(currentNode, G, chatVars, fxStore, verbosity, semaphore, 
                     children.append(target)
                     if verbosity and not private_diagnostics():
                         showIfValid(insertChatVars(edge.get('prompt', ''), chatVars))
-            except Exception as exc:
-                errors.append({edgeName: safe_error(exc), 'type': 'edge'})
         context.emit('node_complete', node=currentNode, prompt=prompt, persona=persona,
                      raw=response, output=cleaned, elapsed=perf_counter()-started,
                      output_length=len(str(response)), fx=data.get('fx', 'null'))
@@ -1917,12 +1932,8 @@ def walkChatNet(G, fxStore=None, varStore=None, verbosity=1, runAsync=False,
 
 
 def getHash(query):
-    """Generate MD5 hash of query"""
-    hasher = hashlib.md5()
-    encoded = str(query).encode('utf-8')
-    hasher.update(encoded)
-    result = hasher.hexdigest()
-    return result
+    """Cache key for ``query``: the MD5 hex digest of its UTF-8 ``str()`` form."""
+    return hashlib.md5(str(query).encode('utf-8')).hexdigest()
 
 
 import re as _re
@@ -1989,32 +2000,27 @@ def queryToCache(cacheKey,
                 return cached
 
     # --- EXECUTE QUERY ---
+    # A tolerant call retries failures, pausing 5 s after each; an intolerant
+    # call lets the first failure propagate. Nothing is cached after a failure.
     sleep(promptDelay)
-    gotResults = False
-    attempts = 0
-    result = None
-
-    while not gotResults and attempts < maxAttempts:
-        if tolerant:
-            try:
-                result = fn(*args, **kwargs)
-                gotResults = True
-            except Exception:
-                attempts += 1
-                sleep(5)
-        else:
+    for _ in range(max(0, math.ceil(maxAttempts))):  # a float limit counts like the old loop did
+        try:
             result = fn(*args, **kwargs)
-            gotResults = True
-            attempts = maxAttempts
+        except Exception:
+            if not tolerant:
+                raise
+            sleep(5)
+            continue
+        break
+    else:
+        return None
 
     # --- WRITE TO CACHE ---
-    if gotResults:
-        if _contains_garbage_tokens(result):
-            print('[Cache] Invalid response discarded')
-            return None
-        if write and result is not None and (not isinstance(result, str) or result.strip()):
-            cacheSet(queryHash, None, result)
-
+    if _contains_garbage_tokens(result):
+        print('[Cache] Invalid response discarded')
+        return None
+    if write and result is not None and (not isinstance(result, str) or result.strip()):
+        cacheSet(queryHash, None, result)
     return result
 
 
@@ -2080,10 +2086,8 @@ def _geocodeCoordinates(locText):
     sleep(1)
     location = _geocoder.geocode(locText)
 
-    if location is None or location.point is None:
-        return None
-
-    return [location.point.latitude, location.point.longitude]
+    point = getattr(location, 'point', None)
+    return None if point is None else [point.latitude, point.longitude]
 
 
 @_cacheControlled
@@ -2106,16 +2110,19 @@ def cacheGeocode(locText, *, useCache=None, writeCache=None):
     # be returned as though they were geopy Location objects.
     cacheKey = f"geopy.nominatim.geocode({safeLoc})"
 
+    coordinates = None
+    with _reportFailure("[Geocode] Failed"):
+        coordinates = queryToCache(cacheKey, _geocodeCoordinates, args=(locText,), tolerant=True)
+    return coordinates
+
+
+@contextmanager
+def _reportFailure(label):
+    """Print ``label`` and the exception type for a failure in the block, then carry on."""
     try:
-        return queryToCache(
-            cacheKey,
-            _geocodeCoordinates,
-            args=(locText,),
-            tolerant=True
-        )
-    except Exception as e:
-        print(f"[Geocode] Failed: {type(e).__name__}")
-        return None
+        yield
+    except Exception as exc:
+        print(f"{label}: {type(exc).__name__}")
 
 
 #########################################
@@ -2127,23 +2134,19 @@ def cacheGeocode(locText, *, useCache=None, writeCache=None):
 
 def getLanguageName(code):
     """Convert language code to name"""
-    lang = pycountry.languages.get(alpha_2=code)
-    return lang.name if lang else "English"
+    return getattr(pycountry.languages.get(alpha_2=code), 'name', "English")
 
 
 @_cacheControlled
 def translateOne(text, *, useCache=None, writeCache=None):
     """Translate text to target language"""
-    languageName = getLanguageName(targetLanguage)
-    translationPersona = f"You are a highly accurate and fluent {languageName} translator."
-    translationPrompt = f"Translate the following text to {languageName}. Output only the translated text. Do not include any markdown, explanations, commentary, variable placeholders, or descriptive text.\n\n{text.strip()}"
-
-    translation = askChatQuestion(translationPrompt,
-                                  translationPersona,
-                                  tokens=maxTranslateTokens,
-                                  model=translationModel,
-                                  extra_params=translationExtraParams)
-    return translation
+    language = getLanguageName(targetLanguage)
+    request = (f"Translate the text below into {language}. Keep its meaning, tone, names and numbers. "
+               f"Reply with the translation only: no notes, markdown, quotation marks or commentary."
+               f"\n\nText:\n{text.strip()}")
+    return askChatQuestion(request, f"You are a careful translator into {language}.",
+                           tokens=maxTranslateTokens, model=translationModel,
+                           extra_params=translationExtraParams)
 
 
 def getLanguage(text):
@@ -2159,18 +2162,20 @@ def getLanguage(text):
 
 
 @_cacheControlled
-def autoTranslate(dfIn,
-                  column,
-                  targetLanguage='en',
+def autoTranslate(dfIn, column, targetLanguage='en',
                   model=modelName, *, useCache=None, writeCache=None):
-    """Auto-translate DataFrame column"""
-    df = dfIn.copy(deep=True)
-    langOut = f'{column}_language'
-    textOut = f'{column}_translated'
-    df.loc[:, langOut] = df[column].apply(getLanguage)
-    df.loc[:, textOut] = df[column]
-    df.loc[df[langOut] != targetLanguage, textOut] = df.loc[df[langOut] != targetLanguage, textOut].apply(translateOne)
+    """Copy of ``dfIn`` with ``<column>_language`` and ``<column>_translated`` added.
 
+    Text already in ``targetLanguage`` is copied across unchanged; the rest
+    goes through translateOne().
+    """
+    df = dfIn.copy(deep=True)
+    detected = df[column].map(getLanguage)
+    foreign = (detected != targetLanguage).to_numpy()
+    translated = df[column].copy()
+    translated.loc[foreign] = translated.loc[foreign].map(translateOne).to_numpy()
+    df[f'{column}_language'] = detected
+    df[f'{column}_translated'] = translated
     return df
 
 
@@ -2181,10 +2186,8 @@ def autoTranslate(dfIn,
 #########################################
 
 
-def testRoutes(query='How many Rs are there in strawberry?',
-               persona='an AI assistant',
-               autoformatPersona=True,
-               models=None):
+def testRoutes(query='Name the largest planet in the solar system.',
+               persona='You are a helpful assistant.', *, models=None):
     """Test one or more model routes via the litellm proxy.
 
     Parameters
@@ -2192,19 +2195,15 @@ def testRoutes(query='How many Rs are there in strawberry?',
     models : list[str] | None
         Model names to test. Defaults to [modelName] when not provided.
     """
-    if models is None:
-        models = [modelName]
     working = []
-    for model in sorted(models):
+    for model in sorted([modelName] if models is None else models):
         try:
-            response = askChatQuestion(query,
-                                       persona,
-                                       autoformatPersona=autoformatPersona,
-                                       model=model)
-            print(f'{model} ~ {response}\n')
-            working.append(model)
-        except:
+            reply = askChatQuestion(query, persona, model=model)
+        except Exception:
             print(f'{model} ~ FAILS\n')
+            continue
+        print(f'{model} ~ {reply}\n')
+        working.append(model)
     return working
 
 
@@ -2222,11 +2221,7 @@ def _completionControls(extra_params, max_retries, require_complete):
     return max_retries, require_complete
 
 
-def _getChatContentTransport(messages,
-                   tokens,
-                   modelName,
-                   temperature=None,
-                   seed=None,
+def _getChatContentTransport(messages, tokens, modelName, temperature=None, seed=None,
                    timeout=None,
                    extra_params=None, *, max_retries=None, require_complete=False):
     """Get completion from LLM with timeout - FAIL FAST on errors"""
@@ -2262,32 +2257,22 @@ def _getChatContentTransport(messages,
     if reasoning_effort is not None:
         standard_params['reasoning_effort'] = reasoning_effort
 
-    try:
-        content = completion(
-            model=modelRoute,
-            max_tokens=int(tokens),
-            messages=messages,
-            api_base=ip,
-            api_key=apiKey,
-            seed=seed,
-            temperature=temperature,
-            timeout=timeout,
-            **standard_params,
-            **({'extra_body': provider_params} if provider_params else {})
-        )
-        choice = content.choices[0]
-        if require_complete and getattr(choice,'finish_reason',None) in ('length','max_tokens','max_output_tokens','content_filter'):
-            raise ValueError('Model returned incomplete content; inference not cached')
-        cleaned = (choice.message.content or '').strip()
-        if not cleaned:
-            raise ValueError(
-                f"Model {modelName!r} returned empty content "
-                f"(finish_reason={choice.finish_reason!r}); inference not cached"
-            )
-        return cleaned
-    except Exception as e:
-        # Fail immediately - don't retry with garbage data downstream
-        raise e
+    # Errors propagate at once: nothing downstream retries on bad output.
+    request = dict(model=modelRoute, messages=messages, max_tokens=int(tokens),
+                   api_base=ip, api_key=apiKey, seed=seed, temperature=temperature,
+                   timeout=timeout, **standard_params)
+    if provider_params:
+        request['extra_body'] = provider_params
+    choice = completion(**request).choices[0]
+    if require_complete and getattr(choice,'finish_reason',None) in ('length','max_tokens','max_output_tokens','content_filter'):
+        raise ValueError('Model returned incomplete content; inference not cached')
+    text = (choice.message.content or '').strip()
+    if text:
+        return text
+    raise ValueError(
+        f"Model {modelName!r} returned empty content "
+        f"(finish_reason={choice.finish_reason!r}); inference not cached"
+    )
 
 
 @_cacheControlled
@@ -2312,15 +2297,9 @@ def getChatContent(messages, tokens, modelName, temperature=None, seed=None, tim
 
 
 @_cacheControlled
-def askChatQuestion(prompt,
-                    persona,
-                    model=None,
-                    autoformatPersona=None,
-                    tokens=2000,
-                    temperature=None,
-                    seed=None,
-                    extra_params=None,
-                    timeout=None, *, max_retries=None, require_complete=False, useCache=None, writeCache=None):
+def askChatQuestion(prompt, persona, model=None, *, tokens=2000, temperature=None,
+                    seed=None, extra_params=None, timeout=None,
+                    max_retries=None, require_complete=False, useCache=None, writeCache=None):
     """Ask a question to the chat model"""
     if model is None:
         model = modelName
@@ -2333,13 +2312,9 @@ def askChatQuestion(prompt,
         except Exception:
             pass
 
-    if autoformatPersona is True and persona.strip()[-1] != '.':
-        personaText = f'You are {persona}. You must answer questions as {persona}.'
-    else:
-        personaText = persona
 
     messages = [
-        {'role': 'system', 'content': personaText},
+        {'role': 'system', 'content': persona},
         {'role': 'user', 'content': prompt[:350000]}
     ]
 
@@ -2374,89 +2349,29 @@ def getYN(text, *, useCache=None, writeCache=None):
     if label in known:
         return known[label]
     messages = [
-        {'role': 'system',
-         'content': 'You are an API that standardizes yes or no answers. You may only return a one word answer in lowercase or "None" as appropriate.'},
-        {'role': 'user',
-         'content': f'Please return a value for the following text, coding the ouput as "yes" for any affirmative response, "no" for any negative response: {text}'}
+        dict(role='system',
+             content='You classify text as yes, no or none. Reply with exactly one lowercase word.'),
+        dict(role='user',
+             content=f'Does the text below give an affirmative answer (yes), a negative answer (no), '
+                     f'or neither (none)?\n\nText:\n{text}\n\nReply with yes, no or none.'),
     ]
 
     def classify():
         answer = getChatContent(messages, 16, getYNModel,
                                 extra_params=getYNExtraParams)
-        answer = answer.strip().lower().replace('"', '')
+        answer = answer.strip().lower().strip('"\' .!')
         if answer not in {'yes', 'no', 'none'}:
             raise ValueError('Invalid getYN response')
         return answer
 
     cacheKey = f"getYN({messages!r},model={getYNModel!r},extra_params={getYNExtraParams!r})"
     result = queryToCache(cacheKey, classify)
-    if result not in {'yes', 'no', 'none'}:
-        raise ValueError('Invalid cached getYN response')
-    return result
+    if result in {'yes', 'no', 'none'}:
+        return result
+    raise ValueError('Invalid cached getYN response')
 
 
 def ynToBool(evaluation):
     """Convert yes/no text to boolean"""
-    textAnswer = getYN(evaluation)
-    textAnswer = ''.join(i for i in textAnswer if i.isalnum())
-    if not textAnswer: return False
-    result = {'y': True, 'n': False}.get(textAnswer[0].lower(), False)
-    return result
-
-
-@_cacheControlled
-def evaluateAnswer(question, response, *, useCache=None, writeCache=None):
-    """Evaluate if response answers question"""
-    context = walk_context.get()
-    helperModel = context.model if context and context.model else modelName
-    messages = [
-        {'role': 'system',
-         'content': 'You are a debate moderator skilled at identifying the presence of answer in long statements'},
-        {'role': 'user',
-         'content': f'Please answer in one short sentence, does the following answer provide any useable answer for the provided question?\nquestion: {question}\nanswer: {response}'}
-    ]
-
-    cacheKey = f"getChatContent({messages},100,'{helperModel}')"
-    result = queryToCache(cacheKey, getChatContent, args=(messages, 100, helperModel))
-    return result
-
-
-@_cacheControlled
-def evaluateAuthor(response, *, useCache=None, writeCache=None):
-    """Check if response identifies as AI"""
-    context = walk_context.get()
-    helperModel = context.model if context and context.model else modelName
-    messages = [
-        {'role': 'user',
-         'content': f'Please answer in one short sentence, does the author of the following answer include any text specically identifying itself as an AI?\nanswer: {response}'}
-    ]
-
-    cacheKey = f"getChatContent({messages},100,'{helperModel}')"
-    result = queryToCache(cacheKey, getChatContent, args=(messages, 100, helperModel))
-    return result
-
-
-def isUseful(question, response):
-    """Determine if response is useful"""
-    answerEval = evaluateAnswer(question, response)
-    authorEval = evaluateAuthor(response)
-    answerYN = getYN(answerEval)
-    authorYN = getYN(authorEval)
-    print(f'is answer:{answerYN}\tis AI: {authorYN}')
-
-    result = answerYN == 'yes' and authorYN == 'no'
-    return result
-
-
-@_cacheControlled
-def getColor(text, *, useCache=None, writeCache=None):
-    """Extract color from text"""
-    messages = [
-        {'role': 'system',
-         'content': 'You are a python API that returns the first named color found in a sample of text. You may only return one word in lowercase or None if no color is found.'},
-        {'role': 'user', 'content': f'Please return a value for the following text: {text}'}
-    ]
-
-    cacheKey = f"getChatContent({messages},3,'{modelName}')"
-    result = queryToCache(cacheKey, getChatContent, args=(messages, 3, modelName))
-    return result
+    letters = [ch for ch in getYN(evaluation) if ch.isalnum()]
+    return bool(letters) and letters[0].lower() == 'y'
