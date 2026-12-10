@@ -1761,7 +1761,7 @@ class Workbench:
             archive.writestr("run.py", CLI_TEMPLATE)
             archive.writestr(
                 "README.txt",
-                "Install TabulAIrity 1.4.1.dev11, then python run.py. Edit project.json, cdens/*.json and fx/*.py. Use --trust-fx for your own Python modules. Credentials belong in environment variables.\n",
+                "Install TabulAIrity 2.0.0, then python run.py. Edit project.json, cdens/*.json and fx/*.py. Use --trust-fx for your own Python modules. Credentials belong in environment variables.\n",
             )
             for dirname in ("inputs", "cdens", "fx", "atoms", "runs", "history"):
                 for path in (root / dirname).rglob("*"):

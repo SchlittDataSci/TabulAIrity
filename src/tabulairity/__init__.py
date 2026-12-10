@@ -18,4 +18,4 @@ from .core import *
 try:
     __version__ = version("TabulAIrity")
 except PackageNotFoundError:
-    __version__ = "1.4.1.dev11"
+    __version__ = "2.0.0"

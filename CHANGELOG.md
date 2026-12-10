@@ -1,4 +1,8 @@
-# Unreleased — provenance rewrite
+# 2.0.0 — 10 December 2026 (provenance rewrite)
+
+License: from 2.0.0, TabulAIrity is licensed under the PolyForm Noncommercial
+License 1.0.0. Releases up to and including 1.4.1.dev11 remain available under
+GPL-3.0-or-later. Commercial use of 2.0.0 and later needs a separate license.
 
 Reimplements every code path last written between February 2024 and November
 2025 (core helpers, the Google Alerts/Sheets connector, prompt self-improvement

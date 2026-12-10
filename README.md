@@ -1,4 +1,4 @@
-# TabulAIrity 1.4.1.dev11
+# TabulAIrity 2.0.0
 
 Complete source and installable release, based on the supplied dev10 installation
 with the pruned-branch repair integrated. Requires Python 3.10 or newer.
@@ -6,7 +6,7 @@ with the pruned-branch repair integrated. Requires Python 3.10 or newer.
 ## Install or develop
 
 ```bash
-python -m pip install --upgrade ./dist/tabulairity-1.4.1.dev11-py3-none-any.whl
+python -m pip install --upgrade ./dist/tabulairity-2.0.0-py3-none-any.whl
 ```
 
 For a repository checkout:
@@ -193,3 +193,7 @@ Slide Deck:
 
 
 Cache policy: independent `useCache`/`writeCache` switches and optional CDEN `cache` cells are documented in [the migration handover](docs/cache-policy-migration.md). Article fetching defaults to respecting robots.txt. Cache flags do not disable workbench workflows or its separate run recorder. Use the core walker API when inputs and results must remain transient.
+
+## License
+
+TabulAIrity 2.0.0 and later are licensed under the [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) (see `LICENSE`). Personal, research and educational use, and use by charities, public research, public health and government bodies, is permitted. Commercial use needs a separate license: contact James Schlitt (schlittdatasci@gmail.com). Releases up to and including 1.4.1.dev11 were published under GPL-3.0-or-later and remain available under it.
